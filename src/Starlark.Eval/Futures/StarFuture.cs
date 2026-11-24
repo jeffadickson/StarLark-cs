@@ -72,6 +72,11 @@ internal sealed class StarFuture : IHostValue
         if (_done.Task.IsCompleted) return;
         // If another task has already ended the run (a limit, or cancellation), do not wait for this one.
         if (_run.LimitFailure is not null) return;
+        if (_run.IsCooperative)
+        {
+            _run.DrainCooperativeSync(this);
+            if (_done.Task.IsCompleted || _run.LimitFailure is not null) return;
+        }
         if (!ExecutionContext.WaitUntilDeadline(_done.Task, waiter.DeadlineTicks, waiter.Token))
         {
             throw new ExecutionLimitException("time", $"Script exceeded the time limit of {waiter.Interpreter.Timeout}");
@@ -153,7 +158,14 @@ internal sealed class StarFuture : IHostValue
                 {
                     new ArgReader("get", a, k).Done();
                     return GetValue();
-                });
+                })
+                {
+                    VmHandler = (_, _, allowAsync, a, k) =>
+                    {
+                        new ArgReader("get", a, k).Done();
+                        return GetValueVm(allowAsync);
+                    },
+                };
                 return true;
             case "done" when _run.Interpreter.Dialect.EnableNondeterministicFutures:
                 value = new Builtin("done", (it, a, k) =>
@@ -188,5 +200,26 @@ internal sealed class StarFuture : IHostValue
         if (!IsDone) throw Fresh(new OperationCanceledException());
         Join(owner);
         return Result();
+    }
+
+    /// <summary>VM-aware <c>future.get()</c>: suspends cooperatively under <c>ExecuteAsync</c> instead of blocking a thread.</summary>
+    private Vm.BuiltinOutcome GetValueVm(bool allowAsync)
+    {
+        var owner = FutureBuiltins.Owner("get");
+        FutureBuiltins.CheckSameRun(this, owner);
+        if (allowAsync && !_done.Task.IsCompleted && _run.LimitFailure is null)
+        {
+            var pending = _run.IsCooperative
+                ? Task.WhenAll(_run.DrainCooperativeAsync(this), _done.Task)
+                : _done.Task;
+            return new Vm.AwaitTaskRequest(pending, () =>
+            {
+                if (_run.LimitFailure is { } failure) throw Fresh(failure);
+                if (!IsDone) throw Fresh(new OperationCanceledException());
+                Join(owner);
+                return new Vm.ValueResult(Vm.StarVal.FromObject(Result()));
+            });
+        }
+        return new Vm.ValueResult(Vm.StarVal.FromObject(GetValue()));
     }
 }

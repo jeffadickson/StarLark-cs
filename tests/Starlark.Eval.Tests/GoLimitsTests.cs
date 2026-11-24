@@ -145,7 +145,7 @@ public class GoLimitsTests
             sb.Append($"def f{i}():\n    return ").Append(new string('-', 900)).Append(i == 39 ? "1" : $"f{i + 1}()").Append('\n');
         }
         sb.Append("x = f0()\n");
-        var e = OnThread(() => New().Execute("t.star", sb.ToString()), OrdinaryStack);
+        var e = OnThread(() => { var it = New(); it.Engine = Engine.TreeWalker; it.Execute("t.star", sb.ToString()); }, OrdinaryStack);
         var se = Assert.IsType<StarlarkException>(e);
         Assert.True(se.RawMessage.Contains("stack overflow") || se.RawMessage.Contains("nested too deeply"), se.RawMessage);
     }
@@ -389,7 +389,9 @@ public class GoLimitsTests
     [Fact]
     public void ARaisedCapIsStillBoundedByTheStack()
     {
+        // This test specifically verifies the tree walker's native stack guard; the bytecode VM uses heap frames.
         var it = New(recursion: true);
+        it.Engine = Engine.TreeWalker;
         it.MaxCallDepth = 1_000_000;
         var e = OnThread(() => it.Execute("t", Countdown + "r = d(500000)\n"), OrdinaryStack);
         Assert.Matches("Starlark stack overflow", Assert.IsType<StarlarkException>(e).RawMessage);
@@ -417,7 +419,9 @@ public class GoLimitsTests
     [Fact]
     public void AScriptStackRunsWhatTheCallersStackCannot()
     {
+        // Specifically exercises ScriptStackSize on the tree walker; on Engine.Bytecode heap frames succeed directly.
         var it = New(recursion: true);
+        it.Engine = Engine.TreeWalker;
         it.MaxCallDepth = 20_000;
         var e = OnThread(() => it.Execute("t", Countdown + "r = d(10000)\n"), OrdinaryStack);
         Assert.Matches("Starlark stack overflow", Assert.IsType<StarlarkException>(e).RawMessage);

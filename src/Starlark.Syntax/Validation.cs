@@ -407,6 +407,10 @@ internal static class ModuleValidator
                 {
                     st.Error(x.Span, "`lambda` is not allowed in this dialect");
                 }
+                else if (lambda.IsArrow && !st.Dialect.EnableArrowLambda)
+                {
+                    st.Error(x.Span, "arrow lambda `=>` is not allowed in this dialect");
+                }
                 ValidateParams(lambda.Parameters, st);
                 break;
         }

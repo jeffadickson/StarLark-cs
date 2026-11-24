@@ -11,14 +11,17 @@ public static class Ops
 
     private static bool IsNum(object? v) => v is BigInteger or double;
 
-    private const int BoxMin = -256, BoxMax = 1023;
+    private const int BoxMin = -256, BoxMax = 8191;
     private static readonly object[] SmallInts = Enumerable.Range(BoxMin, BoxMax - BoxMin + 1).Select(i => (object)new BigInteger(i)).ToArray();
 
     /// <summary>
-    /// Boxes an int result, sharing one pre-built box for the small values (-256 to 1023) that loop counters, indexes and
+    /// Boxes an int result, sharing one pre-built box for the small values (-256 to 8191) that loop counters, indexes and
     /// small sums produce, so the common case allocates nothing. Values are immutable, so sharing is invisible to scripts.
     /// </summary>
     public static object Box(BigInteger v) => v >= BoxMin && v <= BoxMax ? SmallInts[(int)v - BoxMin] : v;
+
+    /// <summary>Fast-path boxing of a 64-bit integer without constructing a temporary <see cref="BigInteger"/> for cached values.</summary>
+    internal static object Box(long v) => v >= BoxMin && v <= BoxMax ? SmallInts[(int)v - BoxMin] : (BigInteger)v;
 
     /// <summary>
     /// The largest int, in bits (see <see cref="Starlark.Syntax.BigIntText.MaxBits"/>): 1,048,576. Every int a script can make
@@ -69,19 +72,10 @@ public static class Ops
     }
 
     /// <summary>
-    /// Converts an int to the nearest double, rounding ties to even. <c>(double)BigInteger</c> truncates instead,
-    /// which disagrees with the reference implementations for values above 2^53.
+    /// Converts an int to the nearest double, rounding ties to even. Since .NET 11, <c>(double)BigInteger</c> rounds the
+    /// exact source value once to the nearest representable IEEE 754 double, matching the reference implementations.
     /// </summary>
-    public static double BigToDouble(BigInteger i)
-    {
-        if (i >= long.MinValue && i <= long.MaxValue) return (double)(long)i;
-        var magnitude = BigInteger.Abs(i);
-        int shift = (int)magnitude.GetBitLength() - 64;
-        ulong top = (ulong)(magnitude >> shift);
-        if (!(magnitude & ((BigInteger.One << shift) - 1)).IsZero) top |= 1;   // sticky bit keeps ties-to-even exact
-        double r = shift > 1100 ? double.PositiveInfinity : Math.ScaleB((double)top, shift);
-        return i.Sign < 0 ? -r : r;
-    }
+    public static double BigToDouble(BigInteger i) => (double)i;
 
     private static double ToDouble(object? v)
     {

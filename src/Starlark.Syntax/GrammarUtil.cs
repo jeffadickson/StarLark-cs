@@ -3,7 +3,7 @@ using System.Text;
 namespace Starlark.Syntax;
 
 /// <summary>An element of an f-string during parsing: literal text, or an expression with its conversion.</summary>
-internal abstract record FStringElement
+internal closed record FStringElement
 {
     public sealed record Text(string Value) : FStringElement;
     public sealed record Expression(Expr Expr, FStringConv Conv, string? Spec = null) : FStringElement;

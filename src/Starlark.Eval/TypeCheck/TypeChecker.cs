@@ -168,6 +168,44 @@ public sealed class TypeChecker
     private Ty Annotation(Expr e, Scope scope)
     {
         StackGuard.CheckSyntax();
+        // Unwrap nested unary type applications (`list[list[...]]`) iteratively so 1,000-deep annotations stay on O(1) stack.
+        List<(Expr Target, Span Span)>? pending = null;
+        while (e is IndexExpr ix)
+        {
+            (pending ??= []).Add((ix.Target, ix.Span));
+            e = ix.Index;
+        }
+        Ty cur = AnnotationLeaf(e, scope);
+        if (pending is not null)
+        {
+            for (int i = pending.Count - 1; i >= 0; i--)
+            {
+                var (target, span) = pending[i];
+                var baseTy = Annotation(target, scope);
+                cur = baseTy switch
+                {
+                    Ty.ListTy { Item: Ty.AnyTy } => new Ty.ListTy(cur),
+                    Ty.SetTy { Item: Ty.AnyTy } => new Ty.SetTy(cur),
+                    Ty.TupleOfTy { Item: Ty.AnyTy } => new Ty.TupleTy([cur]),
+                    Ty.IterableTy { Item: Ty.AnyTy } => new Ty.IterableTy(cur),
+                    Ty.AnyTy => Ty.Any,
+                    _ => ParametrizedError(baseTy, 1, span),
+                };
+            }
+        }
+        return cur;
+    }
+
+    private Ty ParametrizedError(Ty baseTy, int argCount, Span span)
+    {
+        Error(span, argCount > 1 && baseTy is Ty.ListTy or Ty.SetTy
+            ? "[,] can only be applied to dict or tuple functions in type expression"
+            : $"Type `{baseTy}` does not support type parameters: `[...]` is not supported");
+        return Ty.Any;
+    }
+
+    private Ty AnnotationLeaf(Expr e, Scope scope)
+    {
         switch (e)
         {
             case LiteralExpr { } when e is EllipsisLiteral:
@@ -196,8 +234,6 @@ public sealed class TypeChecker
             }
             case TupleExpr t:
                 return new Ty.TupleTy(t.Items.Select(i => Annotation(i, scope)).ToList());
-            case IndexExpr ix:
-                return Parametrized(ix.Target, [ix.Index], scope, e.Span);
             case Index2Expr ix2:
                 return Parametrized(ix2.Target, [ix2.First, ix2.Second], scope, e.Span);
             case ListExpr l when l.Items.Count > 1:
@@ -235,7 +271,7 @@ public sealed class TypeChecker
     /// What a name statically denotes as a <em>definition</em> rather than a value: a record type, an enum type.
     /// These are what <c>R(...)</c> and <c>E(...)</c> construct from, and what annotations like <c>x: R</c> name.
     /// </summary>
-    private abstract record Definition;
+    private closed record Definition;
     private sealed record RecordDef(Ty.RecordTy Type, IReadOnlyList<(string Name, Ty Type, bool HasDefault)> Fields) : Definition;
     private sealed record EnumDef(Ty.Custom Type, IReadOnlyList<Ty> ValueTypes) : Definition;
 

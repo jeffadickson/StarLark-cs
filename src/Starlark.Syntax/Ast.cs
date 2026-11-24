@@ -78,7 +78,7 @@ public sealed class AstString(string value, Span span) : Node(span)
 
 // ======================================================================== expressions
 
-public abstract class Expr(Span span) : Node(span)
+public closed class Expr(Span span) : Node(span)
 {
     /// <summary>Call <paramref name="f"/> on each direct child expression.</summary>
     public abstract void VisitExpr(Action<Expr> f);
@@ -257,10 +257,13 @@ public sealed class IdentExpr(string name, Span span) : Expr(span)
     private protected override void WriteCore(StringBuilder sb) => sb.Append(Name);
 }
 
-public sealed class LambdaExpr(IReadOnlyList<Parameter> parameters, Expr body, Span span) : Expr(span)
+public sealed class LambdaExpr(IReadOnlyList<Parameter> parameters, Expr body, Span span, bool isArrow = false) : Expr(span)
 {
     public IReadOnlyList<Parameter> Parameters { get; } = parameters;
     public Expr Body { get; } = body;
+
+    /// <summary>True when written with arrow syntax (<c>x =&gt; ...</c> or <c>(...) =&gt; ...</c>) rather than <c>lambda</c>.</summary>
+    public bool IsArrow { get; } = isArrow;
 
     public override void VisitExpr(Action<Expr> f)
     {
@@ -282,7 +285,7 @@ public sealed class LambdaExpr(IReadOnlyList<Parameter> parameters, Expr body, S
     }
 }
 
-public abstract class LiteralExpr(Span span) : Expr(span)
+public closed class LiteralExpr(Span span) : Expr(span)
 {
     public override void VisitExpr(Action<Expr> f) { }
 }
@@ -529,7 +532,7 @@ public sealed class TypeExpr(Expr expr) : Node(expr.Span)
     public override string ToString() => Expr.ToString();
 }
 
-public abstract class Argument(Span span) : Node(span)
+public closed class Argument(Span span) : Node(span)
 {
     public abstract Expr Value { get; }
 
@@ -625,7 +628,7 @@ public sealed class Parameter(ParameterKind kind, AssignIdent? name, TypeExpr? t
     }
 }
 
-public abstract class AssignTarget(Span span) : Node(span)
+public closed class AssignTarget(Span span) : Node(span)
 {
     public abstract void VisitExpr(Action<Expr> f);
 
@@ -718,7 +721,7 @@ public sealed class ForClause(AssignTarget variable, Expr over)
 }
 
 /// <summary>A comprehension clause after the first: either another <c>for</c> or an <c>if</c>.</summary>
-public abstract class Clause
+public closed class Clause
 {
     public abstract void VisitExpr(Action<Expr> f);
     internal void Write(StringBuilder sb) => WriteCore(sb);
@@ -741,7 +744,7 @@ public sealed class IfClause(Expr condition) : Clause
 
 // ======================================================================== statements
 
-public abstract class Stmt(Span span) : Node(span)
+public closed class Stmt(Span span) : Node(span)
 {
     /// <summary>Call <paramref name="f"/> on each directly nested statement.</summary>
     public abstract void VisitStmt(Action<Stmt> f);

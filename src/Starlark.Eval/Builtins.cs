@@ -19,21 +19,45 @@ public static class Builtins
             return result;
         });
 
+    private static void AddFast(Dictionary<string, object?> u, string name, Func<Interpreter, ArgReader, object?> fn, VmFastHandler fast) =>
+        u[name] = new Builtin(name, (it, a, k) =>
+        {
+            var r = new ArgReader(name, a, k);
+            var result = fn(it, r);
+            r.Done();
+            return result;
+        })
+        {
+            FastHandler = fast,
+        };
+
+    private static readonly string[] AsciiChars = Enumerable.Range(0, 128).Select(i => ((char)i).ToString()).ToArray();
+
     public static void Install(Dictionary<string, object?> u)
     {
         u["None"] = null;
         u["True"] = true;
         u["False"] = false;
 
-        Add(u, "abs", (_, a) => a.Required("x") switch
+        AddFast(u, "abs", (_, a) => a.Required("x") switch
         {
             BigInteger i => Ops.CheckedInt(BigInteger.Abs(i), "abs"),
             double d => Math.Abs(d),
             var v => throw Err.Param("x", "int or float", v),
+        }, (_, _, args, out res) =>
+        {
+            if (args.Length == 1)
+            {
+                var x = args[0];
+                if (x.IsInt64 && x.Bits != long.MinValue) { res = Vm.StarVal.FromInt64(Math.Abs(x.Bits)); return true; }
+                if (x.IsFloat) { res = Vm.StarVal.FromFloat(Math.Abs(x.AsFloat())); return true; }
+            }
+            res = default;
+            return false;
         });
 
         // chr(i): the string holding the one Unicode code point i. Go's wording is kept for the error cases.
-        Add(u, "chr", (_, a) =>
+        AddFast(u, "chr", (_, a) =>
         {
             var v = a.Required("i");
             if (v is not BigInteger n) throw new StarlarkException($"chr: got {Types.Name(v)}, want int");
@@ -41,11 +65,25 @@ public static class Builtins
             if (n > 0x10FFFF) throw new StarlarkException($"chr: Unicode code point U+{n.ToString("X").TrimStart('0')} out of range (>0x10FFFF)");
             if (n >= 0xD800 && n <= 0xDFFF) throw new StarlarkException($"chr: Unicode code point U+{(int)n:X4} is a surrogate, not a character");
             return char.ConvertFromUtf32((int)n);
+        }, (_, _, args, out res) =>
+        {
+            if (args.Length == 1 && args[0].IsInt64)
+            {
+                long n = args[0].Bits;
+                if ((ulong)n < 128UL) { res = Vm.StarVal.FromRef(AsciiChars[n]); return true; }
+                if ((ulong)n <= 0x10FFFFUL && (n < 0xD800 || n > 0xDFFF))
+                {
+                    res = Vm.StarVal.FromRef(char.ConvertFromUtf32((int)n));
+                    return true;
+                }
+            }
+            res = default;
+            return false;
         });
 
         // ord(s): the code point of a one-character string, or the byte of a one-byte bytes value. (Go also reads a string cut
         // inside a character as U+FFFD; here such a cut is an error when slicing, so that string cannot exist.)
-        Add(u, "ord", (_, a) =>
+        AddFast(u, "ord", (_, a) =>
         {
             var v = a.Required("s");
             switch (v)
@@ -68,11 +106,36 @@ public static class Builtins
                 default:
                     throw new StarlarkException($"ord: got {Types.Name(v)}, want string or bytes");
             }
+        }, (_, _, args, out res) =>
+        {
+            if (args.Length == 1)
+            {
+                switch (args[0].Ref)
+                {
+                    case string { Length: 1 } s when !char.IsSurrogate(s[0]):
+                        res = Vm.StarVal.FromInt64(s[0]);
+                        return true;
+                    case StarUtf16 { Value.Length: 1 } u16 when !char.IsSurrogate(u16.Value[0]):
+                        res = Vm.StarVal.FromInt64(u16.Value[0]);
+                        return true;
+                    case StarBytes { Value.Length: 1 } b:
+                        res = Vm.StarVal.FromInt64(b.Value[0]);
+                        return true;
+                }
+            }
+            res = default;
+            return false;
         });
 
         Add(u, "all", (_, a) => Ops.IterateStepped(a.Required("x")).All(Types.Truthy));
         Add(u, "any", (_, a) => Ops.IterateStepped(a.Required("x")).Any(Types.Truthy));
-        Add(u, "bool", (_, a) => Types.Truthy(a.Optional("x", false)));
+        AddFast(u, "bool", (_, a) => Types.Truthy(a.Optional("x", false)), (_, _, args, out res) =>
+        {
+            if (args.Length == 0) { res = Vm.StarVal.False; return true; }
+            if (args.Length == 1) { res = Vm.StarVal.FromBool(args[0].Truthy()); return true; }
+            res = default;
+            return false;
+        });
 
         Add(u, "bytes", (_, a) => a.Required("x") switch
         {
@@ -114,7 +177,19 @@ public static class Builtins
             throw new StarlarkException("fail: " + JoinChecked(sep, a.Select(Repr.Str).ToList(), "fail: ".Length));
         });
 
-        Add(u, "float", (_, a) => ToFloat(a.Optional("x", 0.0)));
+        AddFast(u, "float", (_, a) => ToFloat(a.Optional("x", 0.0)), (_, _, args, out res) =>
+        {
+            if (args.Length == 0) { res = Vm.StarVal.FromFloat(0.0); return true; }
+            if (args.Length == 1)
+            {
+                var x = args[0];
+                if (x.IsFloat) { res = x; return true; }
+                if (x.IsInt64) { res = Vm.StarVal.FromFloat(x.Bits); return true; }
+                if (x.IsBool) { res = Vm.StarVal.FromFloat(x.Bits != 0 ? 1.0 : 0.0); return true; }
+            }
+            res = default;
+            return false;
+        });
 
         Add(u, "getattr", (_, a) =>
         {
@@ -140,13 +215,92 @@ public static class Builtins
             var v => throw Err.Param("x", "string or bytes", v),
         });
 
-        u["int"] = new Builtin("int", MakeInt);
+        u["int"] = new Builtin("int", MakeInt)
+        {
+            FastHandler = (_, _, args, out res) =>
+            {
+                if (args.Length == 0) { res = Vm.StarVal.FromInt64(0); return true; }
+                if (args.Length == 1)
+                {
+                    var x = args[0];
+                    if (x.IsInt64) { res = x; return true; }
+                    if (x.IsBool) { res = Vm.StarVal.FromInt64(x.Bits != 0 ? 1 : 0); return true; }
+                    if (x.IsFloat)
+                    {
+                        double d = x.AsFloat();
+                        if (double.IsFinite(d) && d > -9223372036854775808.0 && d < 9223372036854775808.0)
+                        {
+                            res = Vm.StarVal.FromInt64((long)Math.Truncate(d));
+                            return true;
+                        }
+                    }
+                }
+                res = default;
+                return false;
+            },
+        };
 
-        Add(u, "len", (_, a) => Ops.Len(a.Required("x")));
+        AddFast(u, "len", (_, a) => Ops.Len(a.Required("x")), (_, _, args, out res) =>
+        {
+            if (args.Length == 1)
+            {
+                switch (args[0].Ref)
+                {
+                    case StarList l: res = Vm.StarVal.FromInt64(l.Count); return true;
+                    case StarTuple t: res = Vm.StarVal.FromInt64(t.Items.Length); return true;
+                    case StarDict d: res = Vm.StarVal.FromInt64(d.Count); return true;
+                    case StarSet s: res = Vm.StarVal.FromInt64(s.Count); return true;
+                    case string str: res = Vm.StarVal.FromInt64(Strings.Len(str)); return true;
+                    case StarUtf16 u16: res = Vm.StarVal.FromInt64(u16.Value.Length); return true;
+                    case StarBytes b: res = Vm.StarVal.FromInt64(b.Value.Length); return true;
+                    case StarRange r when r.Count <= long.MaxValue: res = Vm.StarVal.FromInt64((long)r.Count); return true;
+                }
+            }
+            res = default;
+            return false;
+        });
         Add(u, "list", (_, a) => new StarList(a.Has("x") ? Ops.Materialize(a.Required("x")) : []));
 
-        u["max"] = new Builtin("max", (it, a, k) => MinMax(it, "max", a, k, 1));
-        u["min"] = new Builtin("min", (it, a, k) => MinMax(it, "min", a, k, -1));
+        u["max"] = new Builtin("max", (it, a, k) => MinMax(it, "max", a, k, 1))
+        {
+            VmHandler = (it, _, _, a, k) => MinMaxVm(it, "max", a, k, 1),
+            FastHandler = (_, _, args, out res) =>
+            {
+                if (args.Length == 2)
+                {
+                    var a = args[0];
+                    var b = args[1];
+                    if (a.IsInt64 && b.IsInt64) { res = b.Bits > a.Bits ? b : a; return true; }
+                    if (a.IsFloat && b.IsFloat && !double.IsNaN(a.AsFloat()) && !double.IsNaN(b.AsFloat()))
+                    {
+                        res = b.AsFloat() > a.AsFloat() ? b : a;
+                        return true;
+                    }
+                }
+                res = default;
+                return false;
+            },
+        };
+        u["min"] = new Builtin("min", (it, a, k) => MinMax(it, "min", a, k, -1))
+        {
+            VmHandler = (it, _, _, a, k) => MinMaxVm(it, "min", a, k, -1),
+            FastHandler = (_, _, args, out res) =>
+            {
+                if (args.Length == 2)
+                {
+                    var a = args[0];
+                    var b = args[1];
+                    if (a.IsInt64 && b.IsInt64) { res = b.Bits < a.Bits ? b : a; return true; }
+                    if (a.IsFloat && b.IsFloat && !double.IsNaN(a.AsFloat()) && !double.IsNaN(b.AsFloat()))
+                    {
+                        res = b.AsFloat() < a.AsFloat() ? b : a;
+                        return true;
+                    }
+                }
+                res = default;
+                return false;
+            },
+        };
 
         u["print"] = new Builtin("print", (it, a, k) =>
         {
@@ -181,13 +335,32 @@ public static class Builtins
             return null;
         });
 
-        Add(u, "range", (_, a) =>
+        AddFast(u, "range", (_, a) =>
         {
             var first = a.Int("start");
             var second = a.OptInt("stop");
             var step = a.OptInt("step") ?? BigInteger.One;
             if (step.IsZero) throw new StarlarkException("range() step argument must not be zero");
             return second is null ? new StarRange(0, first, step) : new StarRange(first, second.Value, step);
+        }, (_, _, args, out res) =>
+        {
+            if (args.Length == 1 && args[0].IsInt64)
+            {
+                res = Vm.StarVal.FromRef(new StarRange(0, args[0].Bits, 1));
+                return true;
+            }
+            if (args.Length == 2 && args[0].IsInt64 && args[1].IsInt64)
+            {
+                res = Vm.StarVal.FromRef(new StarRange(args[0].Bits, args[1].Bits, 1));
+                return true;
+            }
+            if (args.Length == 3 && args[0].IsInt64 && args[1].IsInt64 && args[2].IsInt64 && args[2].Bits != 0)
+            {
+                res = Vm.StarVal.FromRef(new StarRange(args[0].Bits, args[1].Bits, args[2].Bits));
+                return true;
+            }
+            res = default;
+            return false;
         });
 
         Add(u, "repr", (_, a) => Repr.Of(a.Required("x")));
@@ -207,15 +380,44 @@ public static class Builtins
             var reverse = r.Bool("reverse", false);
             r.Done();
             return new StarList(Sort(it, items, key, reverse));
-        });
+        })
+        {
+            VmHandler = (it, _, _, a, k) => SortVm(it, a, k),
+        };
 
-        Add(u, "str", (_, a) =>
+        AddFast(u, "str", (_, a) =>
         {
             var v = a.Required("x");
             return v is string or StarBytes or StarUtf16 ? Repr.Str(v) : Repr.Of(v);
+        }, (_, _, args, out res) =>
+        {
+            if (args.Length == 1)
+            {
+                var x = args[0];
+                if (x.Ref is string) { res = x; return true; }
+                if (x.IsInt64) { res = Vm.StarVal.FromRef(x.Bits.ToString(CultureInfo.InvariantCulture)); return true; }
+                if (x.IsBool) { res = Vm.StarVal.FromRef(x.Bits != 0 ? "True" : "False"); return true; }
+                if (x.IsNone) { res = Vm.StarVal.FromRef("None"); return true; }
+            }
+            res = default;
+            return false;
         });
         Add(u, "tuple", (_, a) => new StarTuple(a.Has("x") ? Ops.Materialize(a.Required("x")).ToArray() : []));
-        Add(u, "type", (_, a) => Types.Name(a.Required("x")));
+        AddFast(u, "type", (_, a) => Types.Name(a.Required("x")), (_, _, args, out res) =>
+        {
+            if (args.Length == 1)
+            {
+                var x = args[0];
+                if (x.IsInt64) { res = Vm.StarVal.FromRef("int"); return true; }
+                if (x.IsFloat) { res = Vm.StarVal.FromRef("float"); return true; }
+                if (x.IsBool) { res = Vm.StarVal.FromRef("bool"); return true; }
+                if (x.IsNone) { res = Vm.StarVal.FromRef("NoneType"); return true; }
+                res = Vm.StarVal.FromRef(Types.Name(x.Ref));
+                return true;
+            }
+            res = default;
+            return false;
+        });
 
         u["zip"] = new Builtin("zip", (_, a, k) =>
         {
@@ -529,6 +731,11 @@ public static class Builtins
     {
         // The key function is called exactly once per element, in order.
         List<object?> keys = key is null ? items : items.Select(x => it.CallValue(key, [x])).ToList();
+        return SortWithKeys(items, keys, reverse);
+    }
+
+    private static List<object?> SortWithKeys(List<object?> items, List<object?> keys, bool reverse)
+    {
         if (items.Count >= ParallelSortThreshold && TryParallelSort(items, keys, reverse) is { } sorted) return sorted;
         var idx = Enumerable.Range(0, items.Count).ToArray();
         int sign = reverse ? -1 : 1;
@@ -551,6 +758,39 @@ public static class Builtins
     }
 
     /// <summary>
+    /// VM-aware <c>sorted()</c>: when <c>key</c> is a compiled <see cref="StarFunction"/>, dispatches key calls via
+    /// <see cref="Vm.CallScriptRequest"/> continuations so nested <c>sorted(key=recurse)</c> stays on the VM heap stack.
+    /// </summary>
+    private static Vm.BuiltinOutcome SortVm(Interpreter it, Args a, Kwargs k)
+    {
+        var r = new ArgReader("sorted", a, k);
+        var items = Ops.Materialize(r.Required("x"));
+        var key = r.Optional("key");
+        var reverse = r.Bool("reverse", false);
+        r.Done();
+
+        if (key is StarFunction { Code: not null } sf && items.Count > 0)
+        {
+            List<object?> keys = [with(capacity: items.Count)];
+            int index = 0;
+
+            Vm.BuiltinOutcome Next(Vm.StarVal result)
+            {
+                keys.Add(result.ToObject());
+                index++;
+                if (index < items.Count)
+                {
+                    return new Vm.CallScriptRequest(sf, [Vm.StarVal.FromObject(items[index])], Next);
+                }
+                return new Vm.ValueResult(Vm.StarVal.FromRef(new StarList(SortWithKeys(items, keys, reverse))));
+            }
+
+            return new Vm.CallScriptRequest(sf, [Vm.StarVal.FromObject(items[0])], Next);
+        }
+        return new Vm.ValueResult(Vm.StarVal.FromRef(new StarList(Sort(it, items, key, reverse))));
+    }
+
+    /// <summary>
     /// <c>string.Join</c> for messages built from script values (<c>print</c>, <c>fail</c>), checked against the string ceiling
     /// and the memory budget before anything is built. <paramref name="extra"/> counts chars the caller adds.
     /// </summary>
@@ -564,6 +804,38 @@ public static class Builtins
 
     private static object? MinMax(Interpreter it, string name, Args a, Kwargs k, int sign)
     {
+        var (items, key) = ParseMinMax(name, a, k);
+        var keys = key is null ? items : items.Select(x => it.CallValue(key, [x])).ToList();
+        return PickMinMax(items, keys, sign);
+    }
+
+    private static Vm.BuiltinOutcome MinMaxVm(Interpreter it, string name, Args a, Kwargs k, int sign)
+    {
+        var (items, key) = ParseMinMax(name, a, k);
+        if (key is StarFunction { Code: not null } sf && items.Count > 0)
+        {
+            List<object?> keys = [with(capacity: items.Count)];
+            int index = 0;
+
+            Vm.BuiltinOutcome Next(Vm.StarVal result)
+            {
+                keys.Add(result.ToObject());
+                index++;
+                if (index < items.Count)
+                {
+                    return new Vm.CallScriptRequest(sf, [Vm.StarVal.FromObject(items[index])], Next);
+                }
+                return new Vm.ValueResult(Vm.StarVal.FromObject(PickMinMax(items, keys, sign)));
+            }
+
+            return new Vm.CallScriptRequest(sf, [Vm.StarVal.FromObject(items[0])], Next);
+        }
+        var keysSync = key is null ? items : items.Select(x => it.CallValue(key, [x])).ToList();
+        return new Vm.ValueResult(Vm.StarVal.FromObject(PickMinMax(items, keysSync, sign)));
+    }
+
+    private static (List<object?> Items, object? Key) ParseMinMax(string name, Args a, Kwargs k)
+    {
         object? key = null;
         foreach (var kv in k)
         {
@@ -573,7 +845,11 @@ public static class Builtins
         if (a.Count == 0) throw new StarlarkException($"{name}() requires at least one positional argument");
         var items = a.Count == 1 ? Ops.Materialize(a[0]) : a.ToList();
         if (items.Count == 0) throw new StarlarkException($"Empty sequence: {name}() argument is an empty sequence");
-        var keys = key is null ? items : items.Select(x => it.CallValue(key, [x])).ToList();
+        return (items, key);
+    }
+
+    private static object? PickMinMax(List<object?> items, List<object?> keys, int sign)
+    {
         int best = 0;
         for (int i = 1; i < items.Count; i++)
         {

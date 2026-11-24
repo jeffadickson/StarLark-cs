@@ -105,16 +105,11 @@ static string? Git(string gitRef, string path)
     };
     psi.ArgumentList.Add("show");
     psi.ArgumentList.Add($"{gitRef}:{path.Replace(Path.DirectorySeparatorChar, '/')}");
-    using var p = Process.Start(psi)!;
-    // stderr is read at the same time, so a lot of it cannot fill the pipe and block git.
-    var errTask = p.StandardError.ReadToEndAsync();
-    string o = p.StandardOutput.ReadToEnd();
-    p.WaitForExit();
-    string err = errTask.Result;
-    if (p.ExitCode != 0)
+    var result = Process.RunAndCaptureText(psi);
+    if (result.ExitStatus.ExitCode != 0)
     {
-        Console.Error.WriteLine($"git show failed for {path}: {err.Trim()}");
+        Console.Error.WriteLine($"git show failed for {path}: {result.StandardError.Trim()}");
         return null;
     }
-    return o;
+    return result.StandardOutput;
 }

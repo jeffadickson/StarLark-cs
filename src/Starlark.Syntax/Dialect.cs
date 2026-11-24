@@ -64,6 +64,12 @@ public sealed record Dialect
     /// </summary>
     public bool EnableNondeterministicFutures { get; init; }
 
+    /// <summary>
+    /// Extension: concise arrow-lambda syntax (<c>x =&gt; x + 1</c>, <c>(a, b) =&gt; a + b</c>, <c>() =&gt; 42</c>).
+    /// Desugars directly to <see cref="LambdaExpr"/> and requires <see cref="EnableLambda"/> as well.
+    /// </summary>
+    public bool EnableArrowLambda { get; init; }
+
     /// <summary>Follow the Starlark language standard as much as possible.</summary>
     public static Dialect Standard => new();
 

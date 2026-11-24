@@ -326,27 +326,120 @@ public abstract class Mutable
 
 public sealed class StarList : Mutable
 {
-    private readonly List<object?> _items;
+    private Vm.StarVal[] _vals;
+    private int _count;
+    private ObjectView? _view;
 
-    public StarList() => _items = [];
-    public StarList(IEnumerable<object?> items) => _items = [.. items];
+    public StarList() => _vals = [];
 
-    public int Count => _items.Count;
-    public object? this[int i] => _items[i];
-    public IReadOnlyList<object?> Items => _items;
+    internal StarList(int capacity) => _vals = capacity > 0 ? new Vm.StarVal[capacity] : [];
+
+    internal StarList(ReadOnlySpan<Vm.StarVal> items)
+    {
+        if (items.Length == 0)
+        {
+            _vals = [];
+            return;
+        }
+        _vals = new Vm.StarVal[items.Length];
+        items.CopyTo(_vals);
+        _count = items.Length;
+    }
+
+    public StarList(IEnumerable<object?> items)
+    {
+        if (items is ICollection<object?> col)
+        {
+            _vals = col.Count > 0 ? new Vm.StarVal[col.Count] : [];
+            int i = 0;
+            foreach (var x in col) _vals[i++] = Vm.StarVal.FromObject(x);
+            _count = i;
+        }
+        else if (items is IReadOnlyCollection<object?> rcol)
+        {
+            _vals = rcol.Count > 0 ? new Vm.StarVal[rcol.Count] : [];
+            int i = 0;
+            foreach (var x in rcol) _vals[i++] = Vm.StarVal.FromObject(x);
+            _count = i;
+        }
+        else
+        {
+            _vals = [];
+            foreach (var x in items) AddValUnchecked(Vm.StarVal.FromObject(x));
+        }
+    }
+
+    public int Count => _count;
+    public object? this[int i] => (uint)i < (uint)_count ? _vals[i].ToObject() : throw new ArgumentOutOfRangeException(nameof(i));
+    public IReadOnlyList<object?> Items => _view ??= new ObjectView(this);
+
+    internal Vm.StarVal GetVal(int i) => _vals[i];
+
+    internal void SetVal(int i, Vm.StarVal v)
+    {
+        CheckMutable("list");
+        _vals[i] = v;
+    }
+
+    internal void AddVal(Vm.StarVal v)
+    {
+        CheckMutable("list");
+        CheckGrow(1);
+        AddValUnchecked(v);
+    }
+
+    internal ReadOnlySpan<Vm.StarVal> ValSpan => _vals.AsSpan(0, _count);
+
+    private void AddValUnchecked(Vm.StarVal v)
+    {
+        if (_count == _vals.Length)
+        {
+            int next = _vals.Length == 0 ? 4 : _vals.Length * 2;
+            Array.Resize(ref _vals, next);
+        }
+        _vals[_count++] = v;
+    }
 
     public override void Freeze()
     {
         if (!Frozen)
         {
             base.Freeze();
-            foreach (var x in _items) Freezer.Freeze(x);
+            for (int i = 0; i < _count; i++)
+            {
+                if (_vals[i].IsRef) Freezer.Freeze(_vals[i].Ref);
+            }
         }
     }
 
-    public void Add(object? x) { CheckMutable("list"); CheckGrow(1); _items.Add(x); }
-    public void AddRange(IEnumerable<object?> xs) { var l = xs.ToList(); CheckMutable("list"); CheckGrow(l.Count); _items.AddRange(l); }
-    public void Insert(int i, object? x) { CheckMutable("list"); CheckGrow(1); _items.Insert(i, x); }
+    public void Add(object? x) => AddVal(Vm.StarVal.FromObject(x));
+
+    public void AddRange(IEnumerable<object?> xs)
+    {
+        var l = xs.ToList();
+        CheckMutable("list");
+        CheckGrow(l.Count);
+        if (_count + l.Count > _vals.Length)
+        {
+            int next = Math.Max(_vals.Length == 0 ? 4 : _vals.Length * 2, _count + l.Count);
+            Array.Resize(ref _vals, next);
+        }
+        foreach (var x in l) _vals[_count++] = Vm.StarVal.FromObject(x);
+    }
+
+    public void Insert(int i, object? x)
+    {
+        CheckMutable("list");
+        CheckGrow(1);
+        if (_count == _vals.Length)
+        {
+            int next = _vals.Length == 0 ? 4 : _vals.Length * 2;
+            Array.Resize(ref _vals, next);
+        }
+        if (i < _count) Array.Copy(_vals, i, _vals, i + 1, _count - i);
+        _vals[i] = Vm.StarVal.FromObject(x);
+        _count++;
+    }
 
     /// <summary>
     /// A list grown by <c>append</c>, <c>extend</c>, <c>insert</c> or <c>+=</c> is held to the same ceilings as one built in
@@ -355,14 +448,41 @@ public sealed class StarList : Mutable
     /// </summary>
     private void CheckGrow(long n)
     {
-        long total = _items.Count + n;
-        if (total <= _items.Capacity) return;
+        long total = _count + n;
+        if (total <= _vals.Length) return;
         if (total > Ops.MaxMaterialized) throw new StarlarkException($"List would have {total} elements: the limit is {Ops.MaxMaterialized}");
         MemoryBudget.CheckElements(total, 8);
     }
-    public void RemoveAt(int i) { CheckMutable("list"); _items.RemoveAt(i); }
-    public void Clear() { CheckMutable("list"); _items.Clear(); }
-    public void Set(int i, object? x) { CheckMutable("list"); _items[i] = x; }
+
+    public void RemoveAt(int i)
+    {
+        CheckMutable("list");
+        _count--;
+        if (i < _count) Array.Copy(_vals, i + 1, _vals, i, _count - i);
+        _vals[_count] = default;
+    }
+
+    public void Clear()
+    {
+        CheckMutable("list");
+        Array.Clear(_vals, 0, _count);
+        _count = 0;
+    }
+
+    public void Set(int i, object? x) => SetVal(i, Vm.StarVal.FromObject(x));
+
+    private sealed class ObjectView(StarList list) : IReadOnlyList<object?>
+    {
+        public int Count => list._count;
+        public object? this[int index] => list[index];
+
+        public IEnumerator<object?> GetEnumerator()
+        {
+            for (int i = 0; i < list._count; i++) yield return list._vals[i].ToObject();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 }
 
 internal sealed class NoneKey
@@ -494,7 +614,7 @@ public static class Freezer
                 break;
             case StarTuple t:
                 if (t.Items.Length == 0) break;
-                seenTuples ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+                seenTuples ??= [with(ReferenceEqualityComparer.Instance)];
                 if (!seenTuples.Add(t)) break;
                 foreach (var x in t.Items) Freeze(x, seenTuples);
                 break;
@@ -527,11 +647,26 @@ public interface ICallable
     object? Call(Interpreter interp, IReadOnlyList<object?> args, IReadOnlyList<KeyValuePair<string, object?>> kwargs);
 }
 
+/// <summary>Zero-allocation positional fast path for hot VM builtins operating directly on the VM's <see cref="Vm.StarVal"/> stack.</summary>
+internal delegate bool VmFastHandler(Interpreter interp, ExecutionContext ctx, ReadOnlySpan<Vm.StarVal> args, out Vm.StarVal result);
+
 /// <summary>A native function.</summary>
 public sealed class Builtin(string name, Func<Interpreter, IReadOnlyList<object?>, IReadOnlyList<KeyValuePair<string, object?>>, object?> fn) : ICallable
 {
     public string Name { get; } = name;
     public string TypeName => "builtin_function_or_method";
+
+    /// <summary>
+    /// Optional zero-allocation fast path for positional calls from the VM dispatch loop.
+    /// Returns false to fall back to the general <see cref="Call"/> / <see cref="VmHandler"/> path.
+    /// </summary>
+    internal VmFastHandler? FastHandler { get; init; }
+
+    /// <summary>
+    /// Optional VM-aware invocation handler that can return a <see cref="Vm.CallScriptRequest"/> (heap-frame callback)
+    /// or <see cref="Vm.AwaitTaskRequest"/> (cooperative async suspension).
+    /// </summary>
+    internal Func<Interpreter, ExecutionContext, bool, IReadOnlyList<object?>, IReadOnlyList<KeyValuePair<string, object?>>, Vm.BuiltinOutcome>? VmHandler { get; init; }
 
     /// <remarks>
     /// The function may be host code (<see cref="Interpreter.Define(string, Func{Interpreter, IReadOnlyList{object?}, IReadOnlyList{KeyValuePair{string, object?}}, object?})"/>,

@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using Starlark.Syntax;
@@ -31,6 +32,16 @@ public sealed class Module(Dictionary<string, object?> globals)
     public bool TryGet(string name, out object? value) => globals.TryGetValue(name, out value);
 }
 
+/// <summary>Execution engine used by <see cref="Interpreter"/>.</summary>
+public enum Engine
+{
+    /// <summary>Reference AST tree-walking interpreter.</summary>
+    TreeWalker,
+
+    /// <summary>Heap-frame bytecode VM with constant C# stack depth and unboxed <c>StarVal</c> evaluation.</summary>
+    Bytecode,
+}
+
 /// <summary>A function defined with <c>def</c> or <c>lambda</c>.</summary>
 public sealed class StarFunction : ICallable
 {
@@ -49,6 +60,22 @@ public sealed class StarFunction : ICallable
         Locals = locals;
         Owner = owner;
         CodeMap = codemap;
+    }
+
+    internal StarFunction(Vm.CodeObject code, Vm.StarVal[] valDefaults, Vm.StarVal[] moduleGlobals, Vm.VmCell[]? freeVars, Interpreter owner)
+    {
+        Name = code.Name;
+        Decl = code.Decl;
+        Params = code.Params!;
+        Defaults = [];
+        ValDefaults = valDefaults;
+        Code = code;
+        ModuleGlobals = moduleGlobals;
+        FreeVars = freeVars;
+        Owner = owner;
+        CodeMap = code.CodeMap;
+        Closure = null!;
+        Locals = null!;
     }
 
     public string Name { get; }
@@ -72,10 +99,15 @@ public sealed class StarFunction : ICallable
     internal Stmt? Body { get; }
     internal Expr? LambdaBody { get; }
     internal object?[] Defaults { get; }
+    internal Vm.StarVal[]? ValDefaults { get; }
     internal Frame Closure { get; }
     internal HashSet<string> Locals { get; }
+    internal Vm.CodeObject? Code { get; }
+    internal Vm.StarVal[]? ModuleGlobals { get; }
+    internal Vm.VmCell[]? FreeVars { get; }
     internal Interpreter Owner { get; }
     internal CodeMap CodeMap { get; }
+    internal bool IsTaskSafeFrozen { get; set; }
 
     public object? Call(Interpreter interp, IReadOnlyList<object?> args, IReadOnlyList<KeyValuePair<string, object?>> kwargs) =>
         Owner.CallFromAnywhere(this, args, kwargs);
@@ -90,6 +122,26 @@ public sealed class StarFunction : ICallable
             ParamTypes = ParamTypes,
             ReturnType = ReturnType,
         };
+
+    /// <summary>VM counterpart of <see cref="WithClosure"/>: swaps the function's module globals array to a private snapshot.</summary>
+    internal StarFunction WithVmGlobals(Vm.StarVal[] globals, Func<object?, object?> copyDefault) =>
+        WithVmGlobalsAndFreeVars(globals, FreeVars, copyDefault);
+
+    /// <summary>VM snapshot helper that swaps both the module globals array and captured closure cells.</summary>
+    internal StarFunction WithVmGlobalsAndFreeVars(Vm.StarVal[] globals, Vm.VmCell[]? freeVars, Func<object?, object?> copyDefault)
+    {
+        var src = ValDefaults!;
+        var dst = src.Length == 0 ? [] : new Vm.StarVal[src.Length];
+        for (int i = 0; i < src.Length; i++)
+        {
+            dst[i] = src[i].IsUnassigned ? default : Vm.StarVal.FromObject(copyDefault(src[i].ToObject()));
+        }
+        return new StarFunction(Code!, dst, globals, freeVars, Owner)
+        {
+            ParamTypes = ParamTypes,
+            ReturnType = ReturnType,
+        };
+    }
 
     /// <summary>The frame at the end of the closure chain: the module the function was defined in.</summary>
     internal Frame ModuleFrame
@@ -121,16 +173,51 @@ public sealed class StarFunction : ICallable
             return;
         }
         _freezeQueue = queue = new Queue<StarFunction>();
+        HashSet<object>? frozenArrays = null;
         try
         {
             queue.Enqueue(this);
             while (queue.Count > 0)
             {
                 var fn = queue.Dequeue();
-                foreach (var d in fn.Defaults) Freezer.Freeze(d);
-                for (var f = fn.Closure; f is not null; f = f.Parent)
+                if (fn.ValDefaults is { } vdefs)
                 {
-                    foreach (var v in f.Vars.Values) Freezer.Freeze(v);
+                    foreach (var d in vdefs)
+                    {
+                        if (!d.IsUnassigned && d.Ref is not null) Freezer.Freeze(d.Ref);
+                    }
+                }
+                else
+                {
+                    foreach (var d in fn.Defaults) Freezer.Freeze(d);
+                }
+                if (fn.Code is not null)
+                {
+                    if (fn.FreeVars is { } fvs)
+                    {
+                        foreach (var cell in fvs)
+                        {
+                            if (!cell.Value.IsUnassigned && cell.Value.Ref is not null) Freezer.Freeze(cell.Value.Ref);
+                        }
+                    }
+                    if (fn.ModuleGlobals is { } mg)
+                    {
+                        frozenArrays ??= [with(ReferenceEqualityComparer.Instance)];
+                        if (frozenArrays.Add(mg))
+                        {
+                            for (int i = 0; i < mg.Length; i++)
+                            {
+                                if (!mg[i].IsUnassigned) Freezer.Freeze(mg[i].ToObject());
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (var f = fn.Closure; f is not null; f = f.Parent)
+                    {
+                        foreach (var v in f.Vars.Values) Freezer.Freeze(v);
+                    }
                 }
             }
         }
@@ -160,6 +247,32 @@ public sealed class StarFunction : ICallable
 public sealed class Interpreter
 {
     private enum Flow { Normal, Break, Continue, Return }
+
+    /// <summary>
+    /// Feature switch allowing Native AOT / Blazor WASM trimmers to strip out the reference <see cref="Engine.TreeWalker"/>
+    /// engine when <c>Starlark.Eval.EnableTreeWalker</c> is set to <c>false</c>.
+    /// </summary>
+    [FeatureSwitchDefinition("Starlark.Eval.EnableTreeWalker")]
+    internal static bool IsTreeWalkerSupported =>
+        !AppContext.TryGetSwitch("Starlark.Eval.EnableTreeWalker", out bool enabled) || enabled;
+
+    private static Engine DefaultEngine()
+    {
+        if (!IsTreeWalkerSupported) return Engine.Bytecode;
+        var env = Environment.GetEnvironmentVariable("STARLARK_ENGINE");
+        if (string.Equals(env, "tree", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(env, "treewalker", StringComparison.OrdinalIgnoreCase))
+        {
+            return Engine.TreeWalker;
+        }
+        return Engine.Bytecode;
+    }
+
+    /// <summary>
+    /// Which execution engine runs scripts (<see cref="Engine.Bytecode"/> or <see cref="Engine.TreeWalker"/>).
+    /// Defaults to <see cref="Engine.Bytecode"/> unless overridden by <c>STARLARK_ENGINE=tree</c>.
+    /// </summary>
+    public Engine Engine { get; set; } = DefaultEngine();
 
     private const int DefaultCallDepth = 150;
     private const int DefaultRecursionDepth = 1000;
@@ -264,6 +377,27 @@ public sealed class Interpreter
 
     /// <summary>Loads a module by the identifier given to <c>load()</c>: returns its source, or null if unknown.</summary>
     public Func<string, string?>? SourceLoader { get; set; }
+
+    /// <summary>
+    /// Asynchronous counterpart of <see cref="SourceLoader"/> used during <see cref="ExecuteAsync(string, string)"/> and
+    /// <see cref="CallValueAsync"/> so <c>load()</c> can fetch remote or async modules without blocking the calling thread.
+    /// </summary>
+    public Func<string, CancellationToken, ValueTask<string?>>? AsyncSourceLoader { get; set; }
+
+    /// <summary>
+    /// Optional fast loader returning a precompiled <see cref="CompiledProgram"/> for <c>load()</c>, skipping
+    /// parsing and bytecode compilation when available.
+    /// </summary>
+    public Func<string, CompiledProgram?>? CompiledModuleLoader { get; set; }
+
+    /// <summary>Optional Tier-2 CIL JIT compiler (implemented by <c>Starlark.Jit</c>) for hot leaf functions.</summary>
+    public Vm.IVmJitCompiler? JitCompiler { get; set; }
+
+    /// <summary>Optional bytecode VM debugger hook for breakpoints, single-stepping, and live frame inspection.</summary>
+    public Vm.IVmDebugger? Debugger { get; set; }
+
+    /// <summary>Optional bytecode VM profiler collecting per-function step counts and folded flamegraph stacks.</summary>
+    public Vm.VmProfiler? Profiler { get; set; }
 
     /// <summary>Text written by <c>print()</c>.</summary>
     public Action<string> Print { get; set; } = Console.WriteLine;
@@ -390,9 +524,14 @@ public sealed class Interpreter
         }
     }
 
+    private readonly object? _defaultRange;
+
+    internal bool HasDefaultRange => _universe.TryGetValue("range", out var r) && ReferenceEquals(r, _defaultRange);
+
     public Interpreter()
     {
         Builtins.Install(_universe);
+        _universe.TryGetValue("range", out _defaultRange);
     }
 
     /// <summary>
@@ -442,10 +581,10 @@ public sealed class Interpreter
     }
 
     private bool _universeFrozen;
-    private readonly object _universeGate = new();
+    private readonly Lock _universeGate = new();
 
     /// <summary>Taken around host calls made from tasks, unless the function was registered as thread-safe.</summary>
-    internal readonly object HostCallLock = new();
+    internal readonly Lock HostCallLock = new();
 
     /// <summary>
     /// Freezes everything host code has defined, so tasks only ever read immutable data. Host values must be marked
@@ -570,6 +709,102 @@ public sealed class Interpreter
     /// <summary>Resolve and run a parsed module, then freeze its globals (on a thread of <see cref="ScriptStackSize"/> if set).</summary>
     public Module Execute(AstModule ast) => OnScriptStack(() => ExecuteHere(ast));
 
+    /// <summary>Parse and compile a module once into an immutable, reusable <see cref="CompiledProgram"/>.</summary>
+    public CompiledProgram Compile(string filename, string source) => Compile(AstModule.Parse(filename, source, Dialect));
+
+    /// <summary>Compile a parsed module once into an immutable, reusable <see cref="CompiledProgram"/>.</summary>
+    public CompiledProgram Compile(AstModule ast)
+    {
+        var code = Vm.BytecodeCompiler.CompileModule(ast, _universe.ContainsKey, AllowGlobalReassign);
+        return new CompiledProgram(code, Dialect, AllowGlobalReassign);
+    }
+
+    /// <summary>Execute a previously compiled <see cref="CompiledProgram"/> without re-parsing or re-compiling.</summary>
+    public Module Execute(CompiledProgram program) => OnScriptStack(() =>
+    {
+        if (ExecutionContext.Current is { IsTask: true }) throw new StarlarkException("`Execute` cannot run inside a task");
+        using var vmScope = ExecutionContext.EnterRun(this);
+        return Vm.Vm.ExecuteModule(this, Ctx, program.Code, checkCollected: vmScope.IsOutermost);
+    });
+
+    /// <summary>
+    /// Parse, compile, and run a module asynchronously on the bytecode VM, cooperatively suspending on futures
+    /// (<c>get()</c>, <c>all_of()</c>, <c>first_of()</c>, <c>parallel_map()</c>), async <c>load()</c>, and async host operations.
+    /// </summary>
+    public Task<Module> ExecuteAsync(string filename, string source) => ExecuteAsync(AstModule.Parse(filename, source, Dialect));
+
+    /// <summary>
+    /// Compile and run a parsed module asynchronously on the bytecode VM, cooperatively suspending on futures,
+    /// async <c>load()</c>, and async host operations without blocking the calling thread.
+    /// </summary>
+    public Task<Module> ExecuteAsync(AstModule ast)
+    {
+        if (TypecheckBeforeExecute)
+        {
+            var result = Typecheck(ast);
+            if (result.Errors.Count > 0)
+            {
+                var first = result.Errors[0];
+                var e = new StarlarkException(first.Message);
+                e.AttachLocation(first.Span, first.CodeMap);
+                throw e;
+            }
+        }
+        return ExecuteAsync(Compile(ast));
+    }
+
+    /// <summary>Execute a precompiled <see cref="CompiledProgram"/> asynchronously on the bytecode VM.</summary>
+    public async Task<Module> ExecuteAsync(CompiledProgram program)
+    {
+        if (ExecutionContext.Current is { IsTask: true }) throw new StarlarkException("`Execute` cannot run inside a task");
+        var ctx = new ExecutionContext(this);
+        try
+        {
+            return await Vm.Vm.ExecuteModuleAsync(this, ctx, program.Code, checkCollected: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var f in ctx.Spawned.ToList()) f.Abandon(ctx);
+            if (ctx.Run is { } run && ctx.OwnsRun)
+            {
+                run.Dispose();
+                RecordRun(run.Stats with { Steps = ctx.Steps });
+                ctx.Run = null;
+                ctx.OwnsRun = false;
+            }
+            RecordSteps(ctx.Steps);
+        }
+    }
+
+    /// <summary>Calls a VM-compiled Starlark function asynchronously, cooperatively suspending on futures and async host calls.</summary>
+    public async Task<object?> CallValueAsync(object? callee, IReadOnlyList<object?> args,
+        IReadOnlyList<KeyValuePair<string, object?>>? kwargs = null)
+    {
+        if (callee is not StarFunction { Code: not null } sf)
+        {
+            return CallValue(callee, args, kwargs);
+        }
+        var ctx = new ExecutionContext(this);
+        try
+        {
+            var result = await Vm.Vm.CallFunctionAsync(this, ctx, sf, args, kwargs ?? NoKwargs).ConfigureAwait(false);
+            Futures.FutureBuiltins.CheckAllCollected(ctx);
+            return result;
+        }
+        finally
+        {
+            foreach (var f in ctx.Spawned.ToList()) f.Abandon(ctx);
+            if (ctx.Run is { } run && ctx.OwnsRun)
+            {
+                run.Dispose();
+                RecordRun(run.Stats with { Steps = ctx.Steps });
+                ctx.Run = null;
+                ctx.OwnsRun = false;
+            }
+            RecordSteps(ctx.Steps);
+        }
+    }
+
     private Module ExecuteHere(AstModule ast)
     {
         if (TypecheckBeforeExecute)
@@ -584,6 +819,12 @@ public sealed class Interpreter
             }
         }
         if (ExecutionContext.Current is { IsTask: true }) throw new StarlarkException("`Execute` cannot run inside a task");
+        if (Engine == Engine.Bytecode || !IsTreeWalkerSupported)
+        {
+            var code = Vm.BytecodeCompiler.CompileModule(ast, _universe.ContainsKey, AllowGlobalReassign);
+            using var vmScope = ExecutionContext.EnterRun(this);
+            return Vm.Vm.ExecuteModule(this, Ctx, code, checkCollected: vmScope.IsOutermost);
+        }
         var names = Resolver.Resolve(ast, _universe.ContainsKey, AllowGlobalReassign);
         var frame = new Frame(null, names, isModule: true);
         // Budgets cover the outermost call, including every module it loads: a nested Execute reuses the context.
@@ -627,12 +868,90 @@ public sealed class Interpreter
         {
             throw new StarlarkSyntaxException("Eval expects a single expression", ast.Statement.Span, ast.CodeMap);
         }
+        if (Engine == Engine.Bytecode || !IsTreeWalkerSupported)
+        {
+            var code = Vm.BytecodeCompiler.CompileEval(ast, assign.Value, _universe.ContainsKey);
+            using var vmScope = ExecutionContext.EnterRun(this);
+            var vmValue = Vm.Vm.EvalExpression(this, Ctx, code);
+            if (vmScope.IsOutermost) Futures.FutureBuiltins.CheckAllCollected(Ctx);
+            return vmValue;
+        }
         var names = Resolver.Resolve(ast, _universe.ContainsKey, allowGlobalReassign: true);
         var frame = new Frame(null, names, isModule: true);
         using var scope = ExecutionContext.EnterRun(this);
         var value = EvalExpr(assign.Value, frame, ast.CodeMap);
         if (scope.IsOutermost) Futures.FutureBuiltins.CheckAllCollected(Ctx);
         return value;
+    }
+
+    internal object? LookupUniversal(string name) =>
+        _universe.TryGetValue(name, out var u) ? u : throw new StarlarkException($"Variable `{name}` not found");
+
+    internal bool TryGetCachedModule(string id, out Module? module) => _moduleCache.TryGetValue(id, out module);
+
+    internal Vm.CodeObject BeginVmLoad(string id, ExecutionContext ctx, out int savedDepth, out object[] savedActive)
+    {
+        if (_loadDepth >= MaxLoadDepth)
+        {
+            throw new StarlarkException($"load() nesting exceeds {MaxLoadDepth} modules or the thread's stack (module `{id}`)");
+        }
+        if (CompiledModuleLoader?.Invoke(id) is { } precompiled)
+        {
+            return EnterVmLoadCode(id, precompiled.Code, ctx, out savedDepth, out savedActive);
+        }
+        string src = SourceLoader?.Invoke(id) ?? StandardLibrary.Read(id) ?? throw new StarlarkException($"Cannot load module `{id}`");
+        return BeginVmLoadFromSource(id, src, ctx, out savedDepth, out savedActive);
+    }
+
+    internal Vm.CodeObject BeginVmLoadFromSource(string id, string src, ExecutionContext ctx, out int savedDepth, out object[] savedActive)
+    {
+        if (_loadDepth >= MaxLoadDepth)
+        {
+            throw new StarlarkException($"load() nesting exceeds {MaxLoadDepth} modules or the thread's stack (module `{id}`)");
+        }
+        var ast = AstModule.Parse(id, src, Dialect);
+        if (TypecheckBeforeExecute)
+        {
+            var result = Typecheck(ast);
+            if (result.Errors.Count > 0)
+            {
+                var first = result.Errors[0];
+                var e = new StarlarkException(first.Message);
+                e.AttachLocation(first.Span, first.CodeMap);
+                throw e;
+            }
+        }
+        var code = Vm.BytecodeCompiler.CompileModule(ast, _universe.ContainsKey, AllowGlobalReassign);
+        return EnterVmLoadCode(id, code, ctx, out savedDepth, out savedActive);
+    }
+
+    internal Vm.CodeObject EnterVmLoadCode(string id, Vm.CodeObject code, ExecutionContext ctx, out int savedDepth, out object[] savedActive)
+    {
+        _moduleCache[id] = null;
+        savedDepth = ctx.Depth;
+        savedActive = ctx.Active.ToArray();
+        ctx.Depth = 0;
+        ctx.Active.Clear();
+        _loadDepth++;
+        return code;
+    }
+
+    internal void FinishVmLoad(string id, Module module, ExecutionContext ctx, int savedDepth, object[] savedActive)
+    {
+        _moduleCache[id] = module;
+        _loadDepth--;
+        ctx.Depth = savedDepth;
+        ctx.Active.Clear();
+        foreach (var x in savedActive) ctx.Active.Add(x);
+    }
+
+    internal void AbortVmLoad(string id, ExecutionContext ctx, int savedDepth, object[] savedActive)
+    {
+        _moduleCache.Remove(id);
+        _loadDepth--;
+        ctx.Depth = savedDepth;
+        ctx.Active.Clear();
+        foreach (var x in savedActive) ctx.Active.Add(x);
     }
 
     // ------------------------------------------------------------------ statements
@@ -995,6 +1314,10 @@ public sealed class Interpreter
         // A function of a frozen module called from a thread that is not running a script gets its own run state.
         using var scope = ExecutionContext.EnterRun(this);
         var ctx = Ctx;
+        if (fn.Code is not null)
+        {
+            return Vm.Vm.CallFunction(this, ctx, fn, args, kwargs);
+        }
         bool recursion = Dialect.EnableRecursion;
         int limit = MaxCallDepth;
         // A task also has its own fixed cap, low enough to be reached before the stack runs out whether the task runs on a

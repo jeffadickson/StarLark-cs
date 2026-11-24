@@ -180,7 +180,11 @@ public static class Interop
 
     /// <summary>Wraps a delegate as a named callable Starlark function, converting arguments and result.</summary>
     public static Builtin Wrap(string name, Delegate d, bool threadSafe = false, bool asFuture = false) =>
-        new(name, (interp, args, kwargs) => Invoke(interp, d.Target, d.Method, args, kwargs, true, serialize: !threadSafe, asFuture: asFuture, displayName: name));
+        new(name, (interp, args, kwargs) => Invoke(interp, d.Target, d.Method, args, kwargs, true, serialize: !threadSafe, asFuture: asFuture, displayName: name))
+        {
+            VmHandler = (interp, _, allowAsync, args, kwargs) =>
+                InvokeVm(interp, d.Target, d.Method, args, kwargs, true, serialize: !threadSafe, asFuture: asFuture, displayName: name, allowAsync: allowAsync),
+        };
 
     /// <summary>Wraps a delegate as a callable Starlark function, converting arguments and result.</summary>
     private static Builtin FromDelegate(Delegate d, bool snake) =>
@@ -188,6 +192,14 @@ public static class Interop
 
     private static object? Invoke(Interpreter interp, object? target, MethodBase method, IReadOnlyList<object?> args,
         IReadOnlyList<KeyValuePair<string, object?>> kwargs, bool snake, bool serialize = true, bool asFuture = false, string? displayName = null)
+    {
+        var outcome = InvokeVm(interp, target, method, args, kwargs, snake, serialize, asFuture, displayName, allowAsync: false);
+        return outcome is Vm.ValueResult vr ? vr.Value.ToObject() : throw new InvalidOperationException("Unexpected async outcome in synchronous call");
+    }
+
+    private static Vm.BuiltinOutcome InvokeVm(Interpreter interp, object? target, MethodBase method, IReadOnlyList<object?> args,
+        IReadOnlyList<KeyValuePair<string, object?>> kwargs, bool snake, bool serialize = true, bool asFuture = false,
+        string? displayName = null, bool allowAsync = false)
     {
         var parameters = method.GetParameters();
         var bound = new object?[parameters.Length];
@@ -266,14 +278,14 @@ public static class Interop
             if (serialize && running is { IsTask: true })
             {
                 // Host code is not assumed to be thread-safe: calls from tasks take turns, and the wait still honours the deadline.
-                while (!Monitor.TryEnter(interp.HostCallLock, 25)) running.PollNow();
+                while (!interp.HostCallLock.TryEnter(25)) running.PollNow();
                 try
                 {
                     result = method.Invoke(target, bound);
                 }
                 finally
                 {
-                    Monitor.Exit(interp.HostCallLock);
+                    interp.HostCallLock.Exit();
                 }
             }
             else
@@ -297,12 +309,30 @@ public static class Interop
                 {
                     handedOff = true;   // the future now owns the reserved slot
                     var owner = running!;
-                    return hostRun.StartHostFuture(task, token => ToStarDetached(TaskResult(task), snake, owner, token), owner, shownName);
+                    return new Vm.ValueResult(Vm.StarVal.FromObject(
+                        hostRun.StartHostFuture(task, token => ToStarDetached(TaskResult(task), snake, owner, token), owner, shownName)));
+                }
+                if (allowAsync && !task.IsCompleted)
+                {
+                    return new Vm.AwaitTaskRequest(task, () =>
+                    {
+                        try
+                        {
+                            interp.AwaitHostTask(task, shownName);
+                            return new Vm.ValueResult(Vm.StarVal.FromObject(ToStar(TaskResult(task), snake)));
+                        }
+                        catch (Exception e) when (e is not (StarlarkException or ExecutionLimitException or OperationCanceledException))
+                        {
+                            var failure = HostFailure(e, shownName);
+                            if (failure == e.InnerException) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                            throw failure;
+                        }
+                    });
                 }
                 interp.AwaitHostTask(task, shownName);
                 result = TaskResult(task);
             }
-            return ToStar(result, snake);
+            return new Vm.ValueResult(Vm.StarVal.FromObject(ToStar(result, snake)));
         }
         catch (Exception e) when (e is not (StarlarkException or ExecutionLimitException or OperationCanceledException))
         {

@@ -21,8 +21,6 @@ public enum StringElements
 /// <summary>Element-aware string primitives. The mode is ambient per thread, set while an interpreter runs.</summary>
 internal static class Strings
 {
-    private static readonly UTF8Encoding Strict = new(false, throwOnInvalidBytes: true);
-
     [ThreadStatic] private static StringElements _mode;
 
     public static StringElements Mode => _mode;
@@ -40,14 +38,7 @@ internal static class Strings
         public void Dispose() => _mode = previous;
     }
 
-    private static bool IsAscii(string s)
-    {
-        foreach (char c in s)
-        {
-            if (c >= 0x80) return false;
-        }
-        return true;
-    }
+    private static bool IsAscii(string s) => Ascii.IsValid(s);
 
     public static int Len(string s) =>
         _mode == StringElements.Utf16 || IsAscii(s) ? s.Length : Encoding.UTF8.GetByteCount(s);
@@ -147,13 +138,10 @@ internal static class Strings
 
     private static string DecodeStrict(ReadOnlySpan<byte> bytes)
     {
-        try
-        {
-            return Strict.GetString(bytes);
-        }
-        catch (DecoderFallbackException)
+        if (System.Text.Unicode.Utf8.IndexOfInvalidSubsequence(bytes) >= 0)
         {
             throw new StarlarkException("String slice does not fall on a UTF-8 character boundary");
         }
+        return Encoding.UTF8.GetString(bytes);
     }
 }

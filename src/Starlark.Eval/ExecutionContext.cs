@@ -183,9 +183,13 @@ internal sealed class ExecutionContext
 
     private LiveFrame[] _frames = new LiveFrame[16];
     private int _frameCount;
+    private Vm.VmState? _vmState;
 
-    /// <summary>Number of frames on the live call stack.</summary>
-    public int FrameCount => _frameCount;
+    /// <summary>Per-context VM stacks (frames, value stack, iterators). Allocated lazily on first VM execution.</summary>
+    internal Vm.VmState GetOrCreateVmState() => _vmState ??= new Vm.VmState();
+
+    /// <summary>Number of frames on the live call stack (VM frames when active, else tree-walker side stack).</summary>
+    public int FrameCount => _vmState is { FrameCount: > 0 } vm ? vm.FrameCount : _frameCount;
 
     /// <summary>Pushes a frame for a function or module body that is about to run.</summary>
     public void PushFrame(string name, Syntax.CodeMap? map)
@@ -213,7 +217,10 @@ internal sealed class ExecutionContext
     }
 
     /// <summary>A copy of the frame <paramref name="depthFromTop"/> places below the top (0 is the innermost).</summary>
-    public LiveFrame FrameAt(int depthFromTop) => _frames[_frameCount - 1 - depthFromTop];
+    public LiveFrame FrameAt(int depthFromTop) =>
+        _vmState is { FrameCount: > 0 } vm
+            ? vm.Frames[vm.FrameCount - 1 - depthFromTop].ToLiveFrame()
+            : _frames[_frameCount - 1 - depthFromTop];
 
     /// <summary>The name of this thread of execution, for debugging (Go's <c>Thread.Name</c>).</summary>
     public string Name { get; set; } = "";

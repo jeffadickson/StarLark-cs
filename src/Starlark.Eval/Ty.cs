@@ -7,7 +7,7 @@ namespace Starlark.Eval;
 /// A Starlark type, as used by annotations (<c>x: list[int]</c>), <c>isinstance</c>, and the static checker.
 /// Types are immutable values; build them with the static members.
 /// </summary>
-public abstract record Ty
+public closed record Ty
 {
     // ---------------------------------------------------------------- shape
 

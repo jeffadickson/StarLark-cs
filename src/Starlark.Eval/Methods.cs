@@ -95,6 +95,17 @@ public static class Methods
         return false;
     }
 
+    internal static bool TryGetMethod(object? target, string name, out Method method)
+    {
+        if (TableFor(target) is { } t && t.TryGetValue(name, out var m))
+        {
+            method = m;
+            return true;
+        }
+        method = null!;
+        return false;
+    }
+
     public static object? GetAttr(object? target, string name)
     {
         if (TryGetAttr(target, name, out var v)) return v;
@@ -131,11 +142,20 @@ public static class Methods
     {
         var m = StringMethods;
 
+        var invariantText = System.Globalization.CultureInfo.InvariantCulture.TextInfo;
         m["capitalize"] = (_, self, a) =>
         {
             a.Done();
             var s = (string)self;
-            return s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..].ToLowerInvariant();
+            if (s.Length == 0) return s;
+            var sb = new StringBuilder(s.Length);
+            bool first = true;
+            foreach (var r in s.EnumerateRunes())
+            {
+                sb.Append(first ? invariantText.ToUpper(r) : invariantText.ToLower(r));
+                first = false;
+            }
+            return sb.ToString();
         };
         m["upper"] = (_, self, a) => { a.Done(); return ((string)self).ToUpperInvariant(); };
         m["lower"] = (_, self, a) => { a.Done(); return ((string)self).ToLowerInvariant(); };
@@ -143,12 +163,13 @@ public static class Methods
         m["title"] = (_, self, a) =>
         {
             a.Done();
-            var sb = new StringBuilder();
+            var s = (string)self;
+            var sb = new StringBuilder(s.Length);
             bool prevLetter = false;
-            foreach (char c in (string)self)
+            foreach (var r in s.EnumerateRunes())
             {
-                bool letter = char.IsLetter(c);
-                sb.Append(letter ? (prevLetter ? char.ToLowerInvariant(c) : char.ToUpperInvariant(c)) : c);
+                bool letter = Rune.IsLetter(r);
+                sb.Append(letter ? (prevLetter ? invariantText.ToLower(r) : invariantText.ToUpper(r)) : r);
                 prevLetter = letter;
             }
             return sb.ToString();

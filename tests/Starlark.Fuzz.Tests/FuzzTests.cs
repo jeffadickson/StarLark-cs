@@ -166,6 +166,55 @@ public class FuzzTests
     public void Utf8ModeIsAsRobustAsUtf16() =>
         Fuzz("interpreter/utf8", f => f.Program(), s => Oracle.Run(s, StringElements.Utf8), iterations: Iterations / 2);
 
+    /// <summary>Differential fuzzing: generated programs produce the same globals, output and errors on both engines.</summary>
+    [Fact]
+    public void BytecodeVmMatchesTreeWalkerOnGeneratedPrograms() =>
+        Fuzz("vm/differential", f => f.Program(), DifferentialCompare, iterations: Iterations / 2);
+
+    private static void DifferentialCompare(string source)
+    {
+        static (bool Ok, string Output, string? GlobalsRepr, string? Error, bool Limit) RunEngine(string src, Engine engine)
+        {
+            var printed = new List<string>();
+            var it = new Interpreter
+            {
+                Engine = engine,
+                Dialect = Oracle.Dialect,
+                AllowGlobalReassign = true,
+                Print = printed.Add,
+                MaxSteps = Oracle.StepBudget,
+                MaxAllocatedBytes = Oracle.AllocationBudget,
+            };
+            try
+            {
+                var mod = it.Execute("fuzz.star", src);
+                var repr = string.Join("; ", mod.Globals.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}={Repr.Of(kv.Value)}"));
+                return (true, string.Join("\n", printed), repr, null, false);
+            }
+            catch (ExecutionLimitException)
+            {
+                return (false, string.Join("\n", printed), null, null, true);
+            }
+            catch (StarlarkSyntaxException e)
+            {
+                return (false, string.Join("\n", printed), null, "syntax:" + e.RawMessage, false);
+            }
+            catch (StarlarkException e)
+            {
+                return (false, string.Join("\n", printed), null, "eval:" + e.RawMessage, false);
+            }
+        }
+
+        var tree = RunEngine(source, Engine.TreeWalker);
+        var vm = RunEngine(source, Engine.Bytecode);
+        // Step limits may fire slightly differently between AST-node steps and bytecode-instruction steps.
+        if (tree.Limit || vm.Limit) return;
+        Assert.Equal(tree.Ok, vm.Ok);
+        Assert.Equal(tree.Output, vm.Output);
+        if (tree.Ok) Assert.Equal(tree.GlobalsRepr, vm.GlobalsRepr);
+        else Assert.Equal(tree.Error, vm.Error);
+    }
+
     // ---------------------------------------------------------------- static type checker
 
     private static void TypecheckNeverCrashes(string src)

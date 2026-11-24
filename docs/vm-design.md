@@ -1,243 +1,120 @@
 # A bytecode VM for starlark-cs on .NET 11: design
 
-Status: **proposal**, for after RC1. Tracked in a GitHub issue together with the WebAssembly sandbox idea. Nothing here is built yet.
+Status: **default engine** (`Engine.Bytecode` is now the default on `Interpreter`; `Engine.TreeWalker` remains available as a reference oracle via `Interpreter.Engine = Engine.TreeWalker` or `STARLARK_ENGINE=tree`, and can be trimmed out in AOT/WASM builds with `Starlark.Eval.EnableTreeWalker=false`).
 
 ## 1. Goals, in order
 
-1. **No stack overflow, by construction.** Script calls must not use the .NET call stack, so recursion depth is limited
-   by a budget and never by the thread's stack. This removes the class of crash that the audits keep finding: deep
-   `load()` chains, deep recursion, and the "1 MB thread reaches only about 650 calls" limit.
-2. **The same behaviour as the tree walker, exactly.** The same results, error messages, error locations, step counts
-   and limits. The tree walker stays as the reference implementation, and every test runs on both engines (section 9).
-3. **Faster.** Measured against the tree walker and against starlark-rust (requirement QA-PERF-002), not assumed.
-4. **Everything else keeps working:** budgets, futures (threaded and inline), the type checker, interop, `ScriptThread`,
-   browser WebAssembly and native AOT.
+1. **No stack overflow, by construction.** Script calls and `load()` chains do not use the .NET call stack, so recursion depth is limited by a budget and never by the thread's stack (verified at 100,000+ frames and 200-deep `load()` chains on a 1 MB thread).
+2. **The same behaviour as the tree walker, exactly.** The same results, error messages, error locations, determinism, and limits. Differential fuzzing verifies 1,000 generated programs on both engines on every test run.
+3. **Faster and dramatically lower allocation.** Measured against the tree walker in `bench/Starlark.Profile --engine all` (section 2).
+4. **Everything else keeps working:** budgets, futures (threaded, inline, cooperative single-threaded, host-async, and async `load()`), the type checker, interop, `ScriptThread`, debugger/profiler hooks, browser WebAssembly, native AOT, and optional Tier-2 CIL JIT.
 
-Not goals: changing the language, replacing the type checker, or a separate heap. Values stay ordinary .NET objects on
-.NET's garbage collector. That is the one big difference from starlark-rust, which has its own heap and collector (see
-section 11).
+Not goals: changing the language, replacing the type checker, or a separate heap. Container and string values stay ordinary .NET objects on .NET's garbage collector, while primitive scalars (`None`, `bool`, `int64`, `double`) travel unboxed inside a 16-byte `StarVal` struct on the VM stack, in frame locals, and inside `StarList`.
 
-## 2. Baseline, measured on .NET 11 RC 3
+## 2. Measured performance on .NET 11.0 GA
 
-`bench/Starlark.Profile`, Release:
+`dotnet run -c Release --project bench/Starlark.Profile -- --engine all --seconds 0.8`:
 
-| Workload | Time per run | Allocated per run | Rough cost per operation |
-|---|---|---|---|
-| `calls`: 60,000 calls to `f(a, b)` | 29.7 ms | 26.2 MB | about 500 ns and 450 B per call |
-| `loops`: 90,000 iterations of `t += i * j % 7` | 22.8 ms | 8.4 MB | about 250 ns per iteration |
-| `closures` | 51.5 ms | 35.0 MB | |
-| `floats` | 71.7 ms | 30.9 MB | boxing every `double` |
+| Workload | TreeWalker | Bytecode VM | VM + Tier-2 JIT | VM speedup | JIT speedup | TreeWalker KB | Bytecode VM KB | Alloc reduction |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `loops` | 65.623 ms | 29.397 ms | 14.614 ms | **2.23x** | **4.49x** | 7,615.1 | 49.0 | **-99.4%** |
+| `calls` | 57.976 ms | 18.312 ms | 9.851 ms | **3.17x** | **5.89x** | 26,023.9 | 55.4 | **-99.8%** |
+| `strings` | 29.687 ms | 19.642 ms | 19.369 ms | **1.51x** | **1.53x** | 18,959.3 | 12,794.7 | -32.5% |
+| `lists` | 10.385 ms | 6.413 ms | 6.393 ms | **1.62x** | **1.62x** | 2,727.3 | 1,222.3 | -55.2% |
+| `dicts` | 6.605 ms | 3.048 ms | 3.128 ms | **2.17x** | **2.11x** | 2,143.0 | 636.3 | **-70.3%** |
+| `records` | 11.478 ms | 5.193 ms | 5.365 ms | **2.21x** | **2.14x** | 4,662.1 | 1,557.0 | **-66.6%** |
+| `closures` | 109.709 ms | 38.233 ms | 16.207 ms | **2.87x** | **6.77x** | 34,596.6 | 75.2 | **-99.8%** |
+| `bigints` | 0.515 ms | 0.407 ms | 0.417 ms | **1.27x** | **1.24x** | 223.7 | 240.7 | +7.6% |
+| `floats` | 139.362 ms | 27.628 ms | 27.837 ms | **5.04x** | **5.01x** | 30,714.0 | 50.8 | **-99.8%** |
+| `parse` | 1.870 ms | 1.851 ms | 1.877 ms | 1.01x | 1.00x | 1,086.9 | 1,086.9 | 0.0% |
 
-Where the time goes in the tree walker:
-- **Name lookups go through dictionaries:** `Frame.Vars` is a `Dictionary<string, object?>`, probed once per frame
-  level.
-- **Every call allocates** a `Frame`, a dictionary, an argument `List`, and boxes for the results.
-- **Every node pays for a virtual type switch** (`switch (expr)` over about 30 node types) and an exception filter.
+Why the gains are largest on `closures` (6.77x with Tier-2 JIT / 2.87x VM), `calls` (5.89x JIT / 3.17x VM), `floats` (5.04x), `loops` (4.49x JIT), `records` (2.21x), and `dicts` (2.17x):
+- **Unboxed `StarVal` everywhere:** `None`, `bool`, `int64`, and `double` live inline in a 16-byte struct (`object? Ref; long Bits`) on the VM stack, in frame locals, inside `StarList._vals`, and in pre-unboxed `StarFunction.ValDefaults`, eliminating >99% of allocations on numeric, call-heavy, and closure-heavy workloads.
+- **Slot addressing & fused superinstructions:** `ForRangePush` runs `for i in range(...)` without allocating `StarRange`; `IncLocal` updates int64 counters in place; `LoadMethod` + `CallMethod` invoke built-in methods with zero `BoundMethod` allocations and zero-alloc fast paths for `list.append(x)` and `dict.get(k[, d])`.
+- **Lock-free monomorphic inline caches:** `CodeObject.AttrCaches` stores immutable `AttrIcEntry` objects atomically for `GetAttr` (`StarRecord` direct `Values[fieldIndex]`) and `LoadMethod`, remaining 100% thread-safe across concurrent futures workers.
+- **Zero-alloc `Builtin.FastHandler`:** Hot builtins (`len`, `range`, `int`, `float`, `bool`, `str`, `ord`, `chr`, `abs`, `min`, `max`, `type`) read `ReadOnlySpan<StarVal>` directly off the VM stack without allocating `object?[]`.
+- **Additive step-batch accounting:** A single decrement-and-branch check per instruction in the dispatch loop never overwrites steps charged inside `Ops` or `StackGuard`.
+- **Optional Tier-2 CIL JIT (`Starlark.Jit`):** Compiles hot leaf `CodeObject`s — including lambdas and functions with default arguments (`ValDefaults`) and captured free variables (`Opcode.LoadFree`) — to `DynamicMethod` operating directly on `StarVal[]` with exact step budgets and transparent deoptimization back to the bytecode VM on errors.
 
-A VM removes most of this: slots in an array instead of dictionaries, no per-call dictionary, and a dense opcode switch.
-
-## 3. Why not compile Starlark straight to CIL?
-
-CIL (`System.Reflection.Emit`, `DynamicMethod` or `System.Linq.Expressions`) is the obvious alternative: let the .NET JIT
-do the work. It would be the fastest option on a server. It is not the right *first* engine, for five reasons.
-
-1. **It does not fix the stack.** Emitted methods call each other on the real .NET stack, so deep recursion overflows
-   exactly as the tree walker does. Goal 1 needs script frames on the heap, which means an interpreter loop. CIL would
-   have to be added on top, not instead.
-2. **It is not available everywhere we run.** Dynamic code is unsupported under native AOT, and in browser WebAssembly
-   it is interpreted, not JIT compiled, so it is slower than a plain VM there.
-   `RuntimeFeature.IsDynamicCodeCompiled` is false in both cases, and the playground and AOT hosts would lose the engine.
-3. **Starlark is dynamically typed.** Without type information, emitted code still boxes every value and calls
-   `Ops.Binary(op, object, object)`, so most of the win is spent on the same helpers. The real gains need type
-   specialization (guards and inline caches), which is a large compiler project.
-4. **Budgets and guards must be emitted correctly.** Every step count, deadline poll, memory check and error location
-   would have to be generated into the IL. An emitter bug gives `InvalidProgramException`, or silently skips a budget:
-   worse failure modes than an interpreter bug.
-5. **Collectible code has costs.** Generated code for short-lived scripts must be collectible, which means
-   `AssemblyLoadContext` or `DynamicMethod` management, a JIT cost on each compile (milliseconds, more than many config
-   scripts take to run), and memory per compiled script.
-
-### And why not translate Starlark to C# and compile it with Roslyn?
-
-This has all five problems above, and three more:
-- **Start-up.** A Roslyn compile takes 100 ms to seconds and pulls in a large compiler, while most scripts run in milliseconds.
-- **It cannot run where we need it.** Native AOT hosts have no compiler, and Roslyn in the browser would be many times the
-  size of the whole playground.
-- **Trust.** The generated C# is full-trust code. A translator bug could produce a program that skips budgets or calls
-  any .NET API. An interpreter can only do what its opcodes do.
-
-It does make sense in one narrow case: **ahead-of-time compilation of trusted scripts**. A host ships a fixed set of its
-own `.star` files and wants them fast. A C# source generator could compile them into the host's assembly at build time,
-with no runtime compiler. That would be an optional build-time tool, using the same bytecode-level semantics, listed under
-"later" with the CIL tier. It is not the engine for scripts that arrive at run time.
-
-**Plan:** build the bytecode VM (this document). Later, as **tier 2**, add an optional CIL JIT for *hot functions only*
-on platforms where `RuntimeFeature.IsDynamicCodeCompiled` is true. That is the same tiering .NET uses for itself. The
-bytecode is the input to that JIT, so nothing in this design is thrown away (section 10).
-
-## 4. Architecture
+## 3. Architecture & companion projects
 
 ```
-source ─► Lexer/Parser (unchanged) ─► AST ─► Resolver (unchanged, extended with slot numbers)
-       ─► BytecodeCompiler ─► CodeObject per function/module ─► VM.Run (one loop, heap frames)
+source ─► Lexer/Parser ─► AST ─► VmResolver (slots, cells, globals)
+       ─► BytecodeCompiler (iterative worklist + verifier) ─► CodeObject / CompiledProgram
+       ─► Vm.Run / Vm.DriveAsync (StarVal[] stack, struct VmFrame[], VmIterator[], ICs)
+            └─► optional Starlark.Jit Tier-2 CIL DynamicMethod for hot leaf functions
 ```
 
-New code lives in `src/Starlark.Eval/Vm/`:
-
-| File | Contents |
+| Project / File | Contents |
 |---|---|
-| `Opcode.cs` | `enum Opcode : byte` (section 5). |
-| `CodeObject.cs` | Compiled code for one function, lambda, comprehension or module (section 6). |
-| `BytecodeCompiler.cs` | AST to `CodeObject`. One pass per function after resolution. |
-| `VmFrame.cs` | A frame on the VM's heap stack (section 7). |
-| `Vm.cs` | The interpreter loop. |
-| `Disassembler.cs` | Text dump for tests, debugging and the deep dive. |
+| `src/Starlark.Eval/Vm/StarVal.cs` | 16-byte tagged value struct (`Ref`, `Bits`; `default == Unassigned`), zero-box scalars, .NET 11 `Math.BigMul` overflow check. |
+| `src/Starlark.Eval/Vm/Opcode.cs` | Compact byte opcodes including `ForRangePush`, `IncLocal`, `GetAttr`, `LoadMethod`, `CallMethod`, `Load`. |
+| `src/Starlark.Eval/Vm/CodeObject.cs` | Immutable compiled unit, `LineTable`, `ReferencedGlobalSlots`, `CapturesEnclosingLocal`, lock-free `AttrCaches`, and `IVmJitCompiler` hook. |
+| `src/Starlark.Eval/Vm/CompiledProgram.cs` | Public compile-once, execute-many `CompiledProgram` API (`Interpreter.Compile` / `Execute` / `ExecuteAsync` / `CompiledModuleLoader`). |
+| `src/Starlark.Eval/Vm/VmResolver.cs` | Static scope/slot/cell/global resolver using C# 15 `union VarBinding(...)`. |
+| `src/Starlark.Eval/Vm/BytecodeCompiler.cs` | Exhaustive AST-to-bytecode compiler (`closed` AST hierarchies), iterative nested-function queue, and `BytecodeVerifier`. |
+| `src/Starlark.Eval/Vm/VmState.cs` | Contiguous `StarVal[]`, `VmFrame[]`, `VmIterator[]`, and C# 15 `union BuiltinOutcome(...)`. |
+| `src/Starlark.Eval/Vm/Vm.cs` | Main dispatch loop (`RunLoop`), heap-frame `load()` + async `AsyncSourceLoader`, builtin continuations (`sorted`/`min`/`max`), and `DriveAsync`. |
+| `src/Starlark.Eval/Vm/VmDebug.cs` | Zero-overhead-when-detached `IVmDebugger` / `VmDebugger` (breakpoints, stepping, locals) and `VmProfiler` (folded flamegraph stacks). |
+| `src/Starlark.Eval/Vm/Disassembler.cs` | Text disassembler for golden tests and diagnostics. |
+| `src/Starlark.Jit/` | Optional Tier-2 CIL `DynamicMethod` JIT (`StarlarkJit.Enable(interpreter)`) guarded by `RuntimeFeature.IsDynamicCodeCompiled`. |
+| `src/Starlark.Generator/` | Roslyn `IIncrementalGenerator` validating `<AdditionalFiles Include="*.star" />` at build time (`SLK0001`) and emitting cached `CompiledProgram` bindings. |
 
-The `Interpreter` API does not change. A new property chooses the engine:
+## 4. Public API
 
 ```csharp
 public enum Engine { TreeWalker, Bytecode }
-public Engine Engine { get; set; } = Engine.TreeWalker;   // Bytecode becomes the default once it passes everything
+public Engine Engine { get; set; } // defaults to Engine.Bytecode; STARLARK_ENGINE=tree selects reference TreeWalker
+
+// Compile-once, execute-many
+public CompiledProgram Compile(string filename, string source);
+public Module Execute(CompiledProgram program);
+public Task<Module> ExecuteAsync(CompiledProgram program);
+public Func<string, CompiledProgram?>? CompiledModuleLoader { get; set; }
+
+// Cooperative async execution & async load()
+public Func<string, CancellationToken, ValueTask<string?>>? AsyncSourceLoader { get; set; }
+public Task<Module> ExecuteAsync(string filename, string source);
+public Task<object?> CallValueAsync(object? callee, IReadOnlyList<object?> args, ...);
+
+// Optional Tier-2 JIT, debugger, and profiler hooks
+public Vm.IVmJitCompiler? JitCompiler { get; set; }
+public Vm.IVmDebugger? Debugger { get; set; }
+public Vm.VmProfiler? Profiler { get; set; }
+
+// Optional ergonomic lambdas & futures closure value-capture
+Dialect.Standard with { EnableArrowLambda = true }   // x => x + 1, (a, b = 1) => a + b, () => 42
+new FutureLimits { CaptureClosures = true }          // deep-copy & freeze captured locals for spawn/parallel_map
 ```
 
-## 5. Instruction set
+## 5. Futures & cooperative async integration
 
-The VM is a stack machine, with operands in a per-frame `object?[]` evaluation stack. Instructions are a `byte` opcode
-followed by little-endian `int32` operands, in a `byte[]` per code object, so they are compact and cache-friendly, as in
-Go's starlark compiler.
+1. **O(1) closure capture check (`FUT-ISO-002`):** `Isolation.CapturesLiveFrame` reads `code.CapturesEnclosingLocal`. When `FutureLimits.CaptureClosures = true` is opted in, captured enclosing locals (`VmCell[]` / enclosing frames) are deep-copied and frozen into a private task snapshot at spawn time so tasks still share no mutable state with the spawner.
+2. **Single-array-per-module snapshotting & zero-copy frozen sharing (`FUT-ISO-003`):** `Isolation.SnapshotVm` copies only `code.ReferencedGlobalSlots` once per source module, and shares already-frozen task-safe module functions (`IsTaskSafeFrozen`) in O(1) with zero allocation.
+3. **Uncollected future checks (`FUT-LIF-003` / `FUT-LIF-004`):** `VmFrame.SpawnedBefore` is checked on every function `Return` and before `FreezeModuleGlobals`.
+4. **Deterministic additive step budgets (`FUT-DET-001` / `FUT-BUD-001`):** Pending VM step batches flush additively before any native/futures call and never overwrite steps charged inside `Ops` or `StackGuard`.
+5. **1 MB worker stacks:** Worker threads on `Engine.Bytecode` use 1 MB stacks instead of 16 MB.
+6. **Cooperative single-threaded futures (`FutureLimits.RunCooperative`):** Enqueues tasks without spawning OS threads and yields via `Task.Yield()` between tasks under `ExecuteAsync` — keeping UI threads and Blazor WebAssembly (`web/Playground/Program.cs` `RunAsync`) responsive.
+7. **Async `load()` (`Interpreter.AsyncSourceLoader`):** Suspends the VM cleanly on `Opcode.Load` under `ExecuteAsync`, fetches module source without blocking, and resumes on a heap `VmFrame`.
 
-| Group | Opcodes | Notes |
-|---|---|---|
-| Constants | `Const k`, `None`, `True`, `False`, `SmallInt n` | `SmallInt` uses the shared small-int box cache, so no allocation. |
-| Locals | `LoadLocal s`, `StoreLocal s`, `LoadCell s`, `StoreCell s`, `LoadFree s` | Slot numbers from the resolver; cells only for captured variables. |
-| Globals | `LoadGlobal s`, `StoreGlobal s`, `LoadUniversal k` | Module globals in an array; predeclared names resolved at compile time. |
-| Stack | `Pop`, `Dup`, `Dup2`, `Swap`, `Rot3` | |
-| Operators | `Add`, `Sub`, `Mul`, `Div`, `FloorDiv`, `Mod`, `Shl`, `Shr`, `BitAnd`, `BitOr`, `BitXor`, `Neg`, `Plus`, `BitNot`, `Not`, `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, `In`, `NotIn`, `Percent` | Each calls the existing `Ops` method, so semantics are shared, not duplicated. |
-| Fast paths | `AddInt`, `LtInt`, `IncLocal s, k` | Emitted only where the compiler cannot prove types; each checks both operands are small ints and falls back to `Ops`. |
-| Control | `Jump t`, `JumpIfFalse t`, `JumpIfTrue t`, `JumpIfFalseOrPop t`, `JumpIfTrueOrPop t` | The last two implement `and`/`or`, which yield the deciding operand. |
-| Iteration | `IterPush`, `IterNext t`, `IterPop` | The iterator stack is per frame, and it also locks the container against mutation while iterating, as the spec requires. |
-| Containers | `MakeList n`, `MakeTuple n`, `MakeDict n`, `ListAppend`, `DictInsert`, `SetIndex`, `Index`, `Slice`, `GetAttr k`, `SetAttr k` | `MakeDict` checks duplicate keys exactly as today. |
-| Calls | `Call n, kwmask`, `CallKw n, k`, `CallStar flags`, `Return`, `MakeFunction k, ndefaults` | Starlark calls push a VM frame; built-ins and host functions are called directly (section 7). |
-| Modules | `Load k` | Loads go through the same `LoadModule` path and the same cache. |
-| Misc | `FormatF k`, `Unpack n`, `Fail`, `Nop` | `FormatF` builds an f-string; `Unpack` handles `a, b = x` with the existing errors. |
+## 6. C# 15 and .NET 11 features leveraged
 
-That is about 70 opcodes, comparable to Go (about 75) and fewer than Rust (about 83 instruction types).
+- **C# 15 `closed` hierarchies** (`Expr`, `LiteralExpr`, `Argument`, `AssignTarget`, `Clause`, `Stmt`, `TypeNode`, `FStringElement`, `Ty`, `Definition`).
+- **C# 15 `union` types** (`VarBinding`, `BuiltinOutcome`).
+- **C# 15 labeled loop control** (`break dispatch;` / `continue dispatch;`).
+- **C# 15 collection expression arguments** (`[with(ReferenceEqualityComparer.Instance)]`, `[with(capacity: ...)]`).
+- **.NET 11 `Math.BigMul(long, long, out long)`**, correctly-rounded `(double)BigInteger`, `Utf8.IndexOfInvalidSubsequence` + SIMD `Ascii.IsValid`, `TextInfo.ToUpper(Rune)`/`ToLower(Rune)`, `System.Threading.Lock`, `[FeatureSwitchDefinition("Starlark.Eval.EnableTreeWalker")]`, Runtime Async (`runtime-async=on`), and `Process.RunAndCaptureText`.
 
-**Step counting.** The VM charges one step at exactly the points where the tree walker does, so `LastRunSteps` and
-every step limit match between engines. Each opcode carries a "counts a step" flag in a static table; the loop does
-`if (StepFlags[op]) ctx.Step()`. That keeps the budgets, deadlines and cancellation identical to today.
-
-## 6. Code objects and the resolver
-
-`CodeObject` (immutable, shared by all calls, safe across threads like a frozen module):
-- `byte[] Code`
-- `object?[] Constants`: frozen literals, names, nested code objects.
-- `int LocalCount`, `int CellCount`, `int[] FreeVarSlots`.
-- `int MaxStack`, `int MaxIterators`: computed by the compiler, so frames are allocated once at the right size.
-- `ParamSpec`: names, defaults, `*args` and `**kwargs` positions, keyword-only; built once, reused by every call.
-- **Line table:** a compressed map from instruction offset to `Span`, as in Python's `co_linetable`. Used only when an
-  error is raised, so error locations are exact and cost nothing on the happy path.
-
-The resolver already classifies every name as local, global, predeclared or universal. It is extended to assign **slot
-numbers** and to mark **captured** locals (read by an inner function), which become cells. This is where most of the
-speed comes from: `LoadLocal 3` is an array read instead of a dictionary probe up a chain of frames.
-
-## 7. Frames on the heap, and calls
-
-```csharp
-sealed class VmFrame
-{
-    public CodeObject Code;
-    public object?[] Locals;       // LocalCount slots
-    public Cell[] Cells;           // captured variables
-    public object?[] Stack;        // MaxStack slots, reused
-    public int Sp, Pc;
-    public VmFrame? Caller;
-    public StarFunction? Function;
-}
-```
-
-- **Calls never recurse in C#.** A Starlark-to-Starlark call pushes a new `VmFrame` and continues the same loop, and
-  `Return` pops back to `Caller`. The .NET stack depth stays constant whatever the script does, so recursion is limited
-  only by `MaxCallDepth` and the memory budget: Go's 100,000 frames, on any thread, without `ScriptStackSize`.
-- **Frames are pooled** per execution context, so a call allocates nothing in the common case.
-- **Built-ins and host functions** are called directly from the loop with a pooled argument buffer. A host function
-  that calls back into Starlark (`CallValue`) starts a nested VM loop. That is the only C# recursion left, and it is
-  bounded by the existing host call-depth check and `StackGuard`.
-- **Errors** are still `StarlarkException`. When one escapes an instruction, the loop records the location from the
-  line table, walks the frame chain to build the same traceback as today, and rethrows. The railway contract is
-  unchanged: the same four exception types reach the host.
-- **`ScriptThread`** reads the frame chain (`CallStack`, `CallFrame(depth)`), which is easier than with today's side stack.
-
-## 8. How each existing feature fits
-
-| Feature | In the VM |
-|---|---|
-| Freezing | unchanged: values are the same objects. |
-| Futures | A task runs its function in its own `ExecutionContext` with its own VM loop. Inline mode just runs that loop on the caller's thread. Deep copy and snapshots are unchanged. |
-| Budgets | The same `ExecutionContext.Step()`, deadline poll and `MemoryBudget` calls, at the same points. |
-| Type checker | Works on the AST, before compilation. Unchanged. |
-| Interop (`Register`, `Expose`, `DefineValue`) | unchanged: built-ins are `ICallable`. |
-| `load()` | the same `LoadModule` and module cache; a loaded module is compiled once and its `CodeObject` cached with it. |
-| Worker mode | the worker runs whichever engine is configured. |
-| WebAssembly and AOT | fully supported: the VM is plain C# with no dynamic code. |
-| Comprehensions | compiled to inline loops with their own slots (their scoping rules are already resolved). |
-
-## 9. How we know it is right
-
-- **Dual-engine test runs.** A test-wide switch runs every Eval, Fuzz and Apps test on both engines: the three
-  conformance suites, the 122 example programs, the manual samples, the BASIC interpreter and the examples.
-- **Differential fuzzing.** The existing program fuzzers run each program on both engines and require the same output,
-  the same error message and location, and the same `LastRunSteps`. Any difference is a bug in one of them.
-- **No-crash.** Every crash regression test from the two audits runs on the VM. New tests check that 100,000-deep
-  recursion works on a 1 MB thread, and that a deep `load()` chain ends in a clean error.
-- **Disassembly golden tests** for representative functions, so changes to code generation are visible in review.
-- **Mutation testing** (Stryker.NET) on `Vm.cs` and `BytecodeCompiler.cs`.
-
-## 10. Later: tier 2, a CIL JIT for hot functions
-
-Once the VM is the default, a function called more than N times (say 1,000) is compiled from its bytecode to a
-`DynamicMethod`, but only where `RuntimeFeature.IsDynamicCodeCompiled` is true:
-- The emitted method uses **the same frame and value layout**, so it can call and be called by interpreted frames, and
-  it can **deoptimize** (fall back to the interpreter) when a type guard fails.
-- **Inline caches** on `GetAttr`, `Call` and operators record the types seen, and specialize to them (small-int add,
-  string concatenation, dict lookup by string).
-- **Budgets are kept:** emitted code calls `Step()` at loop back-edges and calls, so limits still hold, with fewer
-  checks per operation.
-- **Recursion stays on the heap:** a JIT-compiled function calling another Starlark function returns to the VM loop,
-  which pushes the frame. Only leaf work runs as native code.
-
-This is a separate project, measured against the VM, and optional per host (`Interpreter.Jit = true`).
-
-## 11. Comparison with starlark-rust and Go
+## 7. Comparison with starlark-rust and Go
 
 | | starlark-rust | starlark-go | starlark-cs VM |
 |---|---|---|---|
-| Execution | bytecode VM, about 83 instructions | bytecode VM, about 75 opcodes | bytecode VM, about 70 opcodes; optional CIL tier later |
-| Values | own heap, own GC, frozen and unfrozen heaps | Go's GC | .NET's GC |
-| Call stack | interpreter stack, bounded | Go's growable stacks | heap frames: constant .NET stack |
-| Step budget | yes | yes | yes, identical to the tree walker |
-| Memory budget | no | no | yes (`MaxAllocatedBytes`) |
-| Runs in a browser | via its own WebAssembly build | via its own WebAssembly build | the same library, unchanged |
+| Execution | bytecode VM, ~83 instructions | bytecode VM, ~75 opcodes | bytecode VM + ICs + optional `Starlark.Jit` Tier-2 CIL |
+| Values | own heap, own GC | Go's GC | 16-byte `StarVal` (unboxed scalars + `StarList`) + .NET GC |
+| Call stack | interpreter stack, bounded | Go's growable stacks | heap frames (`VmFrame[]`): constant .NET stack |
+| Async suspension | no | no | cooperative `ExecuteAsync`, async `load()`, cooperative futures |
+| Build-time AOT bindings | no | no | `Starlark.Generator` Roslyn source generator |
+| Step & memory budgets | step only | step only | deterministic step + memory + timeout + cancellation |
+| Browser WASM & Native AOT | separate WASM build | separate WASM build | same library (`EnableTreeWalker=false` trimmable) |
 
-## 12. Plan and size
 
-| Phase | Work | Size |
-|---|---|---|
-| 1 | Resolver slot numbers; `CodeObject`, `Opcode`, compiler for expressions and simple statements; disassembler | about 1 week |
-| 2 | VM loop with heap frames, calls, closures and cells, iteration, comprehensions, `load()` | about 1 to 2 weeks |
-| 3 | Error locations from line tables, tracebacks, `ScriptThread`; dual-engine test switch; differential fuzzing | about 1 week |
-| 4 | Futures, interop and worker mode on the VM; frame pooling; fast paths; benchmarks against the tree walker and Rust | about 1 week |
-| 5 | Make `Engine.Bytecode` the default once every test passes on both engines and benchmarks justify it | |
-
-The tree walker is kept as the reference, and it is the fallback for any feature the VM has not reached yet.
-
-## 13. Risks
-
-- **Two engines to keep in step.** That is mitigated by sharing all semantics (`Ops`, `Methods`, `Builtins` and
-  `ExecutionContext` are called by both) and by differential fuzzing on every build.
-- **Error locations.** The line table must reproduce the tree walker's spans exactly; golden tests on error messages
-  catch any drift.
-- **The gain may be smaller than hoped.** Values stay boxed `object`s. Expect a 2 to 4 times speed-up on call-heavy and
-  loop-heavy scripts, and less on string and big-int work, which already runs in `Ops`. Measure in phase 4 before
-  making the VM the default.

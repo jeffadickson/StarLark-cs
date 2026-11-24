@@ -381,7 +381,9 @@ internal sealed class RawLexer
                     : c1 == '=' ? (TokenKind.SlashEqual, 2) : (TokenKind.Slash, 1);
                 break;
             case '%': (kind, len) = c1 == '=' ? (TokenKind.PercentEqual, 2) : (TokenKind.Percent, 1); break;
-            case '=': (kind, len) = c1 == '=' ? (TokenKind.EqualEqual, 2) : (TokenKind.Equal, 1); break;
+            case '=':
+                (kind, len) = c1 == '=' ? (TokenKind.EqualEqual, 2) : c1 == '>' ? (TokenKind.FatArrow, 2) : (TokenKind.Equal, 1);
+                break;
             case '!':
                 if (c1 != '=')
                 {

@@ -21,9 +21,10 @@ public static partial class Playground
     /// </summary>
     /// <param name="source">The program.</param>
     /// <param name="options">
-    /// Comma-separated features: <c>types</c> (annotations, records, enums), <c>fstrings</c>, <c>futures</c> (parallel_map,
-    /// spawn, all_of), <c>recursion</c>, <c>utf16</c> (UTF-16 string elements instead of UTF-8), <c>check</c> (run the static
-    /// type checker first and do not run the program if it finds errors).
+    /// Comma-separated features: <c>types</c> (annotations, records, enums), <c>fstrings</c>, <c>arrows</c> (arrow
+    /// lambdas <c>x =&gt; x + 1</c>), <c>futures</c> (parallel_map, spawn, all_of), <c>recursion</c>, <c>utf16</c>
+    /// (UTF-16 string elements instead of UTF-8), <c>check</c> (run the static type checker first and do not run the
+    /// program if it finds errors).
     /// </param>
     [JSExport]
     public static string Run(string source, string options)
@@ -37,6 +38,7 @@ public static partial class Playground
                 EnableTopLevelStmt = true,
                 EnableTypes = opts.Contains("types") || opts.Contains("check") ? DialectTypes.Enable : DialectTypes.Disable,
                 EnableFStrings = opts.Contains("fstrings"),
+                EnableArrowLambda = opts.Contains("arrows"),
                 EnableFutures = opts.Contains("futures"),
                 EnableRecursion = opts.Contains("recursion"),
                 EnableKeywordOnlyArguments = true,
@@ -62,6 +64,68 @@ public static partial class Playground
                 if (result.Errors.Count > 0) error = $"{result.Errors.Count} type error(s); the program was not run";
             }
             if (error is null) it.Execute("playground.star", source);
+        }
+        catch (StarlarkSyntaxException e)
+        {
+            error = e.Message;
+        }
+        catch (ExecutionLimitException e)
+        {
+            error = $"limit reached ({e.Limit}): {e.Message}";
+        }
+        catch (StarlarkException e)
+        {
+            error = e.Message;
+        }
+        catch (Exception e)
+        {
+            error = $"internal error: {e.GetType().Name}: {e.Message}";
+        }
+        long steps = it.LastRunSteps;
+        return "{\"output\":" + Json(output.ToString()) + ",\"error\":" + (error is null ? "null" : Json(error)) +
+               ",\"ms\":" + clock.Elapsed.TotalMilliseconds.ToString("F1", CultureInfo.InvariantCulture) + ",\"steps\":" + steps + "}";
+    }
+
+    /// <summary>
+    /// Runs a Starlark program asynchronously on the default bytecode VM with cooperative single-threaded futures,
+    /// yielding to the browser event loop between futures tasks so the tab stays responsive.
+    /// </summary>
+    [JSExport]
+    public static async Task<string> RunAsync(string source, string options)
+    {
+        var opts = options.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet();
+        var output = new StringBuilder();
+        var it = new Interpreter
+        {
+            Dialect = Dialect.Standard with
+            {
+                EnableTopLevelStmt = true,
+                EnableTypes = opts.Contains("types") || opts.Contains("check") ? DialectTypes.Enable : DialectTypes.Disable,
+                EnableFStrings = opts.Contains("fstrings"),
+                EnableArrowLambda = opts.Contains("arrows"),
+                EnableFutures = opts.Contains("futures"),
+                EnableRecursion = opts.Contains("recursion"),
+                EnableKeywordOnlyArguments = true,
+                EnablePositionalOnlyArguments = true,
+            },
+            Print = line => { if (output.Length < 200_000) output.Append(line).Append('\n'); },
+            MaxSteps = 20_000_000,
+            Timeout = TimeSpan.FromSeconds(10),
+            MaxAllocatedBytes = 256L * 1024 * 1024,
+            StringElements = opts.Contains("utf16") ? StringElements.Utf16 : StringElements.Utf8,
+            FutureLimits = new FutureLimits { RunCooperative = true },
+        };
+        string? error = null;
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            if (opts.Contains("check"))
+            {
+                var result = it.Typecheck("playground.star", source);
+                foreach (var e in result.Errors) output.Append("type error: ").Append(e.Message).Append('\n');
+                if (result.Errors.Count > 0) error = $"{result.Errors.Count} type error(s); the program was not run";
+            }
+            if (error is null) await it.ExecuteAsync("playground.star", source);
         }
         catch (StarlarkSyntaxException e)
         {

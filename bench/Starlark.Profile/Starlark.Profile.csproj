@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Starlark.Eval\Starlark.Eval.csproj" />
+    <ProjectReference Include="..\..\src\Starlark.Jit\Starlark.Jit.csproj" />
     <ProjectReference Include="..\..\src\Starlark.Syntax\Starlark.Syntax.csproj" />
   </ItemGroup>
 

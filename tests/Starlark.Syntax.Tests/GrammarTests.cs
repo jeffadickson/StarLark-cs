@@ -527,4 +527,38 @@ public class GrammarTests
     [Fact]
     public void FStringsRequireDialectSupport() =>
         Assert.Contains("must enable f-strings", ParseErr("x = f\"{y}\"", Dialect.Standard).Message);
+
+    // ---------------------------------------------------------------- arrow lambdas
+
+    [Fact]
+    public void ArrowLambdasParseAllForms()
+    {
+        var d = Dialect.AllOptionsInternal with { EnableArrowLambda = true };
+        Assert.Equal("f = (lambda x: (x + 1))\n", Parse("f = x => x + 1", d));
+        Assert.Equal("f = (lambda : 42)\n", Parse("f = () => 42", d));
+        Assert.Equal("f = (lambda x: (x * 2))\n", Parse("f = (x) => x * 2", d));
+        Assert.Equal("f = (lambda a, b = 1: (a + b))\n", Parse("f = (a, b = 1) => a + b", d));
+        Assert.Equal("f = (lambda *xs, **kw: xs)\n", Parse("f = (*xs, **kw) => xs", d));
+        Assert.Equal("f = (lambda x: (lambda y: (x + y)))\n", Parse("f = x => y => x + y", d));
+        Assert.Equal("f = (lambda x: (x if (x > 0) else -x))\n", Parse("f = x => x if x > 0 else -x", d));
+        Assert.Equal("r = f((lambda x: (x + 1)), key = (lambda a, b: (a - b)))\n",
+            Parse("r = f(x => x + 1, key = (a, b) => a - b)", d));
+        Assert.Equal("r = (lambda a, b: (a + b))(2, 3)\n", Parse("r = ((a, b) => a + b)(2, 3)", d));
+        Assert.Equal("xs = [x for x in items if (lambda y: y) if (x > 0)]\n",
+            Parse("xs = [x for x in items if y => y if x > 0]", d));
+        // Non-arrow parenthesized expressions and tuples still parse identically.
+        Assert.Equal("t = (a, b)\n", Parse("t = (a, b)", d));
+        Assert.Equal("v = x\n", Parse("v = ((x))", d));
+        Assert.Equal("v = f(x)\n", Parse("v = (f(x))", d));
+    }
+
+    [Fact]
+    public void ArrowLambdasRequireDialectSupport()
+    {
+        Assert.Contains("arrow lambda `=>` is not allowed", ParseErr("f = x => x + 1", Dialect.Standard).Message);
+        Assert.Contains("arrow lambda `=>` is not allowed", ParseErr("f = (a, b) => a + b", Dialect.Standard).Message);
+        Assert.Contains("arrow lambda `=>` is not allowed", ParseErr("f = () => 1", Dialect.Standard).Message);
+        Assert.Contains("`lambda` is not allowed",
+            ParseErr("f = x => x + 1", Dialect.Standard with { EnableLambda = false, EnableArrowLambda = true }).Message);
+    }
 }

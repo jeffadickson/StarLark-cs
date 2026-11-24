@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using Starlark.Eval;
+using Starlark.Jit;
 using Starlark.Syntax;
 
 // A profiler for the interpreter: representative workloads, each measured for time, allocation and GC pressure, plus a
 // sampling profile written by the runtime itself (see --trace), which needs no external tool and no code in the interpreter.
 //
-//   Starlark.Profile [--workload name] [--seconds 3] [--list]
+//   Starlark.Profile [--workload name] [--seconds 3] [--engine tree|bytecode|jit|both|all] [--list]
 //
 // Run it in Release: `dotnet run -c Release --project bench/Starlark.Profile`.
 
@@ -18,22 +19,57 @@ if (options.List)
     return 0;
 }
 
+if (options.EngineMode is "both" or "all")
+{
+    bool showJit = options.EngineMode == "all";
+    if (showJit)
+    {
+        Console.WriteLine($"{"workload",-14} {"tree ms",9} {"vm ms",9} {"jit ms",9} {"vm x",7} {"jit x",7} {"tree KB",10} {"vm KB",10}");
+        Console.WriteLine(new string('-', 83));
+    }
+    else
+    {
+        Console.WriteLine($"{"workload",-14} {"tree ms",9} {"vm ms",9} {"speedup",8} {"tree KB",10} {"vm KB",10}");
+        Console.WriteLine(new string('-', 66));
+    }
+    foreach (var w in workloads)
+    {
+        if (options.Only is not null && w.Name != options.Only) continue;
+        var rt = Measure.Run(w, options.Seconds, Engine.TreeWalker, jit: false);
+        var rv = Measure.Run(w, options.Seconds, Engine.Bytecode, jit: false);
+        if (showJit)
+        {
+            var rj = Measure.Run(w, options.Seconds, Engine.Bytecode, jit: true);
+            Console.WriteLine($"{w.Name,-14} {rt.MsPerRun,9:F3} {rv.MsPerRun,9:F3} {rj.MsPerRun,9:F3} {rt.MsPerRun / rv.MsPerRun,6:F2}x {rt.MsPerRun / rj.MsPerRun,6:F2}x {rt.AllocatedKbPerRun,10:F1} {rv.AllocatedKbPerRun,10:F1}");
+        }
+        else
+        {
+            double speedup = rt.MsPerRun / rv.MsPerRun;
+            Console.WriteLine($"{w.Name,-14} {rt.MsPerRun,9:F3} {rv.MsPerRun,9:F3} {speedup,7:F2}x {rt.AllocatedKbPerRun,10:F1} {rv.AllocatedKbPerRun,10:F1}");
+        }
+    }
+    return 0;
+}
+
+bool useJit = options.EngineMode == "jit";
+var engine = options.EngineMode == "tree" ? Engine.TreeWalker : Engine.Bytecode;
+Console.WriteLine($"Engine: {engine}{(useJit ? " + Tier-2 JIT" : "")}");
 Console.WriteLine($"{"workload",-18} {"ms/run",9} {"runs/s",9} {"alloc KB/run",13} {"gen0",5} {"gen1",5} {"gen2",5}");
 Console.WriteLine(new string('-', 92));
 foreach (var w in workloads)
 {
     if (options.Only is not null && w.Name != options.Only) continue;
-    var r = Measure.Run(w, options.Seconds);
+    var r = Measure.Run(w, options.Seconds, engine, useJit);
     Console.WriteLine($"{w.Name,-18} {r.MsPerRun,9:F3} {r.RunsPerSecond,9:F1} {r.AllocatedKbPerRun,13:F1} {r.Gen0,5} {r.Gen1,5} {r.Gen2,5}");
 }
 return 0;
 
-sealed record Options(string? Only, double Seconds, bool List)
+sealed record Options(string? Only, double Seconds, bool List, string EngineMode)
 {
     public static Options Parse(string[] args)
     {
         string? Get(string n) { int i = Array.IndexOf(args, "--" + n); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null; }
-        return new Options(Get("workload"), double.TryParse(Get("seconds"), out var s) ? s : 3, args.Contains("--list"));
+        return new Options(Get("workload"), double.TryParse(Get("seconds"), out var s) ? s : 3, args.Contains("--list"), Get("engine") ?? "bytecode");
     }
 }
 
@@ -81,9 +117,15 @@ readonly record struct Result(double MsPerRun, double RunsPerSecond, double Allo
 
 static class Measure
 {
-    public static Result Run(Workload w, double seconds)
+    public static Result Run(Workload w, double seconds, Engine engine, bool jit)
     {
-        Interpreter Fresh() => w.Make?.Invoke() ?? new Interpreter { Dialect = Dialect.Standard with { EnableTopLevelStmt = true } };
+        Interpreter Fresh()
+        {
+            var it = w.Make?.Invoke() ?? new Interpreter { Dialect = Dialect.Standard with { EnableTopLevelStmt = true } };
+            it.Engine = engine;
+            if (jit) StarlarkJit.Enable(it, hotThreshold: 50);
+            return it;
+        }
 
         // Warm up the JIT (including tiered PGO) before measuring.
         for (int i = 0; i < 12; i++) RunOnce(w, Fresh());

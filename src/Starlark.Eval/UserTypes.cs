@@ -44,17 +44,23 @@ public sealed record RecordField(string Name, Ty Type, object? Default, bool Has
 /// </summary>
 public sealed class StarRecordType : ICallable, IUserType
 {
+    private readonly Dictionary<string, int> _fieldIndex;
+
     public StarRecordType(IReadOnlyList<RecordField> fields, string? name = null)
     {
         Fields = fields;
         Name = name ?? "record";
         Ty = new Ty.Custom(Name, this);
+        _fieldIndex = new Dictionary<string, int>(fields.Count, StringComparer.Ordinal);
+        for (int i = 0; i < fields.Count; i++) _fieldIndex[fields[i].Name] = i;
     }
 
     public string Name { get; internal set; }
     public string TypeName => "record";
     public IReadOnlyList<RecordField> Fields { get; }
     public Ty Ty { get; }
+
+    internal int FindFieldIndex(string name) => _fieldIndex.TryGetValue(name, out int idx) ? idx : -1;
 
     public bool IsInstance(object? v) => v is StarRecord r && ReferenceEquals(r.Type, this);
 
@@ -68,8 +74,10 @@ public sealed class StarRecordType : ICallable, IUserType
         var set = new bool[Fields.Count];
         foreach (var (name, value) in kwargs)
         {
-            int i = Fields.ToList().FindIndex(f => f.Name == name);
-            if (i < 0) throw new StarlarkException($"Unexpected parameter named `{name}` for call to `{Name}`");
+            if (!_fieldIndex.TryGetValue(name, out int i))
+            {
+                throw new StarlarkException($"Unexpected parameter named `{name}` for call to `{Name}`");
+            }
             if (set[i]) throw new StarlarkException($"Argument `{name}` was supplied more than once");
             Annotations.Check(Fields[i].Type, value, "argument", name);
             values[i] = value;

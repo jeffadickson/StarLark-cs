@@ -11,7 +11,7 @@ namespace Starlark.Eval.Futures;
 internal static class Isolation
 {
     /// <summary>Deep-copies <paramref name="value"/>. <paramref name="seen"/> maps originals to copies so aliasing survives.</summary>
-    public static object? Copy(object? value, Dictionary<object, object?> seen, int depth = 0, bool freeze = false)
+    public static object? Copy(object? value, Dictionary<object, object?> seen, int depth = 0, bool freeze = false, bool captureClosures = false)
     {
         if (depth > 200) throw new StarlarkException("Cannot pass a value this deeply nested to a task");
         // Function defaults that hold functions restart the depth count, so the stack itself is checked too.
@@ -28,7 +28,7 @@ internal static class Isolation
                 {
                     var copy = new StarList();
                     seen[l] = copy;
-                    foreach (var x in l.Items) copy.Add(Copy(x, seen, depth + 1, freeze));
+                    foreach (var x in l.Items) copy.Add(Copy(x, seen, depth + 1, freeze, captureClosures));
                     if (freeze) copy.Freeze();
                     return copy;
                 });
@@ -38,7 +38,7 @@ internal static class Isolation
                 {
                     var copy = new StarDict();
                     seen[d] = copy;
-                    foreach (var kv in d.Entries) copy.Set(Copy(kv.Key, seen, depth + 1, freeze), Copy(kv.Value, seen, depth + 1, freeze));
+                    foreach (var kv in d.Entries) copy.Set(Copy(kv.Key, seen, depth + 1, freeze, captureClosures), Copy(kv.Value, seen, depth + 1, freeze, captureClosures));
                     if (freeze) copy.Freeze();
                     return copy;
                 });
@@ -48,19 +48,19 @@ internal static class Isolation
                 {
                     var copy = new StarSet();
                     seen[s] = copy;
-                    foreach (var x in s.Items) copy.Add(Copy(x, seen, depth + 1, freeze));
+                    foreach (var x in s.Items) copy.Add(Copy(x, seen, depth + 1, freeze, captureClosures));
                     if (freeze) copy.Freeze();
                     return copy;
                 });
             case StarTuple t:
-                return Remember(t, seen, () => new StarTuple(t.Items.Select(x => Copy(x, seen, depth + 1, freeze)).ToArray()));
+                return Remember(t, seen, () => new StarTuple(t.Items.Select(x => Copy(x, seen, depth + 1, freeze, captureClosures)).ToArray()));
             case StarStruct st:
                 return Remember(st, seen, () =>
-                    new StarStruct(st.Fields.Select(kv => new KeyValuePair<string, object?>(kv.Key, Copy(kv.Value, seen, depth + 1, freeze))).ToList()));
+                    new StarStruct(st.Fields.Select(kv => new KeyValuePair<string, object?>(kv.Key, Copy(kv.Value, seen, depth + 1, freeze, captureClosures))).ToList()));
             case StarRecord rec:
                 return Remember(rec, seen, () =>
                 {
-                    var values = rec.Values.Select(x => Copy(x, seen, depth + 1, freeze)).ToArray();
+                    var values = rec.Values.Select(x => Copy(x, seen, depth + 1, freeze, captureClosures)).ToArray();
                     return new StarRecord(rec.Type, values);
                 });
             case BoundMethod { Receiver: Mutable { Frozen: false } }:
@@ -68,7 +68,7 @@ internal static class Isolation
             case StarEnumValue or StarEnumType or StarRecordType or TypeValue or Builtin or BoundMethod:
                 return value;   // immutable, or a reference to immutable machinery
             case StarFunction f:
-                return Snapshot(f, seen);
+                return Snapshot(f, seen, captureClosures);
             case StarFuture:
                 throw new StarlarkException("A future cannot be passed to a task");
             case IHostValue h:
@@ -194,6 +194,7 @@ internal static class Isolation
     /// </summary>
     public static bool CapturesLiveFrame(StarFunction fn)
     {
+        if (fn.Code is { } code) return code.CapturesEnclosingLocal;
         var free = FreeNames(fn);
         // Only frames below the module can be live: a module frame is handled by Snapshot (and is stable once sealed).
         for (var frame = fn.Closure; frame is not null && !frame.IsModule; frame = frame.Parent)
@@ -204,30 +205,38 @@ internal static class Isolation
     }
 
     /// <summary>
-    /// A private copy of the module-level state a top-level function reads: exactly its free variables, each frozen. A
-    /// function of a module that is still executing therefore sees the globals as they are now, and nothing the module
-    /// binds later. The copy lives in a new, sealed module frame that no other thread writes.
+    /// A private copy of the module-level state (and, when <paramref name="captureClosures"/> is enabled, enclosing
+    /// local variables) a function reads: exactly its free variables, each frozen. A function of a module that is still
+    /// executing therefore sees the bindings as they are now, and nothing bound later. The copy lives in a new, sealed
+    /// frame (or private <see cref="Vm.StarVal"/> globals and <see cref="Vm.VmCell"/> arrays under the bytecode VM)
+    /// that no other thread writes.
     /// </summary>
     /// <remarks>
     /// The functions it reads are snapshotted too, with a worklist rather than recursion, so a chain of thousands of global
     /// functions (f1 calls f0, f2 calls f1, ...) cannot overflow the spawner's stack.
     /// </remarks>
-    public static StarFunction Snapshot(StarFunction fn, Dictionary<object, object?> seen)
+    public static StarFunction Snapshot(StarFunction fn, Dictionary<object, object?> seen, bool captureClosures = false)
     {
         if (seen.TryGetValue(fn, out var done)) return (StarFunction)done!;
+        if (fn.Code is not null) return SnapshotVm(fn, seen, captureClosures);
+
         var pending = new Queue<(StarFunction Original, StarFunction Copy, Frame Frame)>();
-        var result = Begin(fn, seen, pending);
+        var result = Begin(fn, seen, pending, captureClosures);
         while (pending.Count > 0)
         {
             var (original, _, frame) = pending.Dequeue();
-            var module = original.ModuleFrame;
             foreach (var name in FreeNames(original))
             {
-                if (module.Locals.Contains(name) && module.Vars.TryGetValue(name, out var value))
+                for (var cur = original.Closure; cur is not null; cur = cur.Parent)
                 {
-                    frame.Vars[name] = value is StarFunction other
-                        ? (seen.TryGetValue(other, out var c) ? c : Begin(other, seen, pending))
-                        : Copy(value, seen, 0, freeze: true);
+                    if (!cur.Locals.Contains(name)) continue;
+                    if (cur.Vars.TryGetValue(name, out var value))
+                    {
+                        frame.Vars[name] = value is StarFunction other
+                            ? (seen.TryGetValue(other, out var c) ? c : Begin(other, seen, pending, captureClosures))
+                            : Copy(value, seen, 0, freeze: true, captureClosures: captureClosures);
+                    }
+                    break;
                 }
             }
             frame.Sealed = true;
@@ -235,16 +244,115 @@ internal static class Isolation
         return result;
     }
 
-    /// <summary>Makes the copy of one function with an empty frame, registers it, and queues the frame to be filled in.</summary>
-    private static StarFunction Begin(StarFunction fn, Dictionary<object, object?> seen,
-        Queue<(StarFunction Original, StarFunction Copy, Frame Frame)> pending)
+    /// <summary>
+    /// Snapshots a VM-compiled function using its statically computed <see cref="Vm.CodeObject.ReferencedGlobalSlots"/>
+    /// and, when <paramref name="captureClosures"/> is enabled, its captured <see cref="Vm.VmCell"/> array.
+    /// Functions from the same module share one private snapshot <see cref="Vm.StarVal"/> array per spawn so a chain of
+    /// 20,000 global functions allocates a single globals array rather than 20,000 copies, while leaving unreferenced
+    /// and not-yet-assigned slots as <see cref="Vm.StarVal.Unassigned"/>.
+    /// </summary>
+    private static StarFunction SnapshotVm(StarFunction fn, Dictionary<object, object?> seen, bool captureClosures)
     {
-        if (CapturesLiveFrame(fn))
+        var pending = new Queue<(StarFunction Original, Vm.StarVal[] SnapGlobals, Vm.VmCell[]? SnapFree)>();
+        var result = BeginVm(fn, seen, pending, captureClosures);
+        while (pending.Count > 0)
+        {
+            var (original, snapGlobals, snapFree) = pending.Dequeue();
+            if (snapFree is not null && original.FreeVars is { } srcFree)
+            {
+                for (int i = 0; i < srcFree.Length; i++)
+                {
+                    var val = srcFree[i].Value;
+                    if (val.IsUnassigned) continue;
+                    if (val.Ref is StarFunction other)
+                    {
+                        var copiedFn = seen.TryGetValue(other, out var c)
+                            ? (StarFunction)c!
+                            : other.Code is not null
+                                ? BeginVm(other, seen, pending, captureClosures)
+                                : Snapshot(other, seen, captureClosures);
+                        snapFree[i].Value = Vm.StarVal.FromRef(copiedFn);
+                    }
+                    else
+                    {
+                        snapFree[i].Value = Vm.StarVal.FromObject(Copy(val.ToObject(), seen, 0, freeze: true, captureClosures: captureClosures));
+                    }
+                }
+            }
+            var srcGlobals = original.ModuleGlobals!;
+            foreach (int slot in original.Code!.ReferencedGlobalSlots)
+            {
+                if (!snapGlobals[slot].IsUnassigned) continue;
+                var val = srcGlobals[slot];
+                if (val.IsUnassigned) continue;
+                if (val.Ref is StarFunction other)
+                {
+                    var copiedFn = seen.TryGetValue(other, out var c)
+                        ? (StarFunction)c!
+                        : other.Code is not null
+                            ? BeginVm(other, seen, pending, captureClosures)
+                            : Snapshot(other, seen, captureClosures);
+                    snapGlobals[slot] = Vm.StarVal.FromRef(copiedFn);
+                }
+                else
+                {
+                    snapGlobals[slot] = Vm.StarVal.FromObject(Copy(val.ToObject(), seen, 0, freeze: true, captureClosures: captureClosures));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static StarFunction BeginVm(StarFunction fn, Dictionary<object, object?> seen,
+        Queue<(StarFunction Original, Vm.StarVal[] SnapGlobals, Vm.VmCell[]? SnapFree)> pending, bool captureClosures)
+    {
+        if (fn.Code!.CapturesEnclosingLocal && !captureClosures)
         {
             throw new StarlarkException($"A closure over variables of a function that is still running (`{fn.Name}`) cannot cross to a task: define it at module level or pass the values as arguments");
         }
-        var frame = new Frame(null, fn.ModuleFrame.Locals, isModule: true);
-        var copy = fn.WithClosure(frame, d => Copy(d, seen, 0, freeze: true));
+        if (fn.IsTaskSafeFrozen)
+        {
+            seen[fn] = fn;
+            return fn;
+        }
+        var srcGlobals = fn.ModuleGlobals!;
+        if (!seen.TryGetValue(srcGlobals, out var existingGlobals))
+        {
+            existingGlobals = new Vm.StarVal[srcGlobals.Length];
+            seen[srcGlobals] = existingGlobals;
+        }
+        var snapGlobals = (Vm.StarVal[])existingGlobals!;
+        Vm.VmCell[]? snapFree = null;
+        if (fn.FreeVars is { Length: > 0 } srcFree)
+        {
+            snapFree = new Vm.VmCell[srcFree.Length];
+            for (int i = 0; i < snapFree.Length; i++) snapFree[i] = new Vm.VmCell();
+        }
+        var copy = fn.WithVmGlobalsAndFreeVars(snapGlobals, snapFree, d => Copy(d, seen, 0, freeze: true, captureClosures: captureClosures));
+        seen[fn] = copy;
+        pending.Enqueue((fn, snapGlobals, snapFree));
+        return copy;
+    }
+
+    /// <summary>Makes the copy of one function with an empty frame, registers it, and queues the frame to be filled in.</summary>
+    private static StarFunction Begin(StarFunction fn, Dictionary<object, object?> seen,
+        Queue<(StarFunction Original, StarFunction Copy, Frame Frame)> pending, bool captureClosures)
+    {
+        if (!captureClosures && CapturesLiveFrame(fn))
+        {
+            throw new StarlarkException($"A closure over variables of a function that is still running (`{fn.Name}`) cannot cross to a task: define it at module level or pass the values as arguments");
+        }
+        HashSet<string> locals = fn.ModuleFrame.Locals;
+        if (captureClosures && !fn.Closure.IsModule)
+        {
+            locals = new HashSet<string>(locals);
+            for (var cur = fn.Closure; cur is not null && !cur.IsModule; cur = cur.Parent)
+            {
+                locals.UnionWith(cur.Locals);
+            }
+        }
+        var frame = new Frame(null, locals, isModule: true);
+        var copy = fn.WithClosure(frame, d => Copy(d, seen, 0, freeze: true, captureClosures: captureClosures));
         seen[fn] = copy;   // before following references, so functions that call each other terminate
         pending.Enqueue((fn, copy, frame));
         return copy;

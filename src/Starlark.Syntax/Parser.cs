@@ -62,6 +62,10 @@ internal sealed class Parser
     /// <summary>Current token with its span; null at EOF (or after a deferred lexer error).</summary>
     private Lexeme? _current;
 
+    /// <summary>Lazy lookahead buffer populated only when peeking ahead (e.g. for arrow lambdas).</summary>
+    private List<Lexeme>? _lookahead;
+    private int _laPos;
+
     /// <summary>Deferred lexer error encountered while advancing the token stream.</summary>
     private StarlarkSyntaxException? _pendingError;
 
@@ -75,16 +79,18 @@ internal sealed class Parser
         _current = NextFrom();
     }
 
+    private Lexeme? NextFromRaw() => _tokens.MoveNext() ? _tokens.Current : null;
+
     private Lexeme? NextFrom()
     {
-        if (!_tokens.MoveNext())
+        var l = NextFromRaw();
+        if (l is null)
         {
             return null;
         }
-        var l = _tokens.Current;
-        if (l.IsError)
+        if (l.Value.IsError)
         {
-            _pendingError = l.Error;
+            _pendingError = l.Value.Error;
             return null;
         }
         return l;
@@ -95,6 +101,25 @@ internal sealed class Parser
         if (_current is { } c)
         {
             _lastEnd = c.End;
+        }
+        if (_lookahead is not null && _laPos < _lookahead.Count)
+        {
+            var next = _lookahead[_laPos++];
+            if (_laPos == _lookahead.Count)
+            {
+                _lookahead.Clear();
+                _laPos = 0;
+            }
+            if (next.IsError)
+            {
+                _pendingError = next.Error;
+                _current = null;
+            }
+            else
+            {
+                _current = next;
+            }
+            return;
         }
         // A deferred error stays the first one.
         _current = _pendingError is null ? NextFrom() : null;
@@ -111,6 +136,23 @@ internal sealed class Parser
     private TokenKind? Peek => _current?.Token!.Kind;
 
     private bool PeekIs(TokenKind k) => _current is { } c && c.Token!.Kind == k;
+
+    private TokenKind? PeekAt(int offset)
+    {
+        if (offset == 0) return _current?.Token!.Kind;
+        if (_current is null || _pendingError is not null) return null;
+        _lookahead ??= [];
+        int needed = _laPos + offset;
+        while (_lookahead.Count < needed)
+        {
+            if (_lookahead.Count > 0 && _lookahead[^1].IsError) return null;
+            var next = NextFromRaw();
+            if (next is null) return null;
+            _lookahead.Add(next.Value);
+        }
+        var target = _lookahead[needed - 1];
+        return target.IsError ? null : target.Token!.Kind;
+    }
 
     private int Pos => _current?.Start ?? _lastEnd;
 
@@ -566,13 +608,17 @@ internal sealed class Parser
         or TokenKind.FStringStart or TokenKind.OpeningRound or TokenKind.OpeningSquare or TokenKind.OpeningCurly
         or TokenKind.Plus or TokenKind.Minus or TokenKind.Tilde or TokenKind.Not or TokenKind.Ellipsis;
 
-    /// <summary>A <c>Test</c>: includes the ternary and lambda.</summary>
+    /// <summary>A <c>Test</c>: includes the ternary, keyword lambda, and arrow lambda.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private Expr ParseTest()
     {
         if (PeekIs(TokenKind.Lambda))
         {
             return ParseLambda();
+        }
+        if (IsArrowLambdaStart())
+        {
+            return ParseArrowLambda(allowTernaryBody: true);
         }
         return ContinueTernary(ParseExpr(0));
     }
@@ -595,9 +641,144 @@ internal sealed class Parser
         Advance(); // lambda
         var parameters = ParseCommaSeparatedLambdaParams();
         Expect(TokenKind.Colon);
-        var body = allowTernaryBody ? ParseTest() : PeekIs(TokenKind.Lambda) ? ParseLambdaNoCondition() : ParseOrTest();
+        var body = ParseLambdaBodyExpr(allowTernaryBody);
         Leave();
         return new LambdaExpr(parameters, body, SpanOf(l, _lastEnd));
+    }
+
+    private Expr ParseLambdaBodyExpr(bool allowTernaryBody) =>
+        allowTernaryBody
+            ? ParseTest()
+            : PeekIs(TokenKind.Lambda) ? ParseLambdaNoCondition()
+            : IsArrowLambdaStart() ? ParseArrowLambda(allowTernaryBody: false)
+            : ParseOrTest();
+
+    /// <summary>
+    /// Returns true if the upcoming tokens start an arrow lambda (<c>x =&gt; ...</c> or <c>(...) =&gt; ...</c>).
+    /// Rejects non-parameter parenthesized expressions (e.g. <c>((x))</c>, <c>(a + b)</c>, <c>(f(x))</c>) in O(1) tokens.
+    /// </summary>
+    private bool IsArrowLambdaStart()
+    {
+        var k = Peek;
+        if (k == TokenKind.Identifier)
+        {
+            return PeekAt(1) == TokenKind.FatArrow;
+        }
+        if (k == TokenKind.OpeningRound)
+        {
+            return IsParenArrowLambdaStart();
+        }
+        return false;
+    }
+
+    private bool IsParenArrowLambdaStart()
+    {
+        var first = PeekAt(1);
+        if (first == TokenKind.ClosingRound)
+        {
+            return PeekAt(2) == TokenKind.FatArrow;
+        }
+        if (first is not (TokenKind.Identifier or TokenKind.Star or TokenKind.StarStar or TokenKind.Slash))
+        {
+            return false;
+        }
+        int depth = 1;
+        bool inDefault = false;
+        for (int i = 1; ; i++)
+        {
+            var tok = PeekAt(i);
+            if (tok is null) return false;
+            if (depth == 1)
+            {
+                if (!inDefault)
+                {
+                    switch (tok.Value)
+                    {
+                        case TokenKind.ClosingRound:
+                            return PeekAt(i + 1) == TokenKind.FatArrow;
+                        case TokenKind.Equal:
+                            inDefault = true;
+                            break;
+                        case TokenKind.Identifier:
+                        case TokenKind.Comma:
+                        case TokenKind.Star:
+                        case TokenKind.StarStar:
+                        case TokenKind.Slash:
+                            break;
+                        default:
+                            return false;
+                    }
+                }
+                else
+                {
+                    switch (tok.Value)
+                    {
+                        case TokenKind.ClosingRound:
+                            return PeekAt(i + 1) == TokenKind.FatArrow;
+                        case TokenKind.Comma:
+                            inDefault = false;
+                            break;
+                        case TokenKind.OpeningRound:
+                        case TokenKind.OpeningSquare:
+                        case TokenKind.OpeningCurly:
+                            depth++;
+                            break;
+                        case TokenKind.ClosingSquare:
+                        case TokenKind.ClosingCurly:
+                            return false;
+                    }
+                }
+            }
+            else
+            {
+                switch (tok.Value)
+                {
+                    case TokenKind.OpeningRound:
+                    case TokenKind.OpeningSquare:
+                    case TokenKind.OpeningCurly:
+                        depth++;
+                        break;
+                    case TokenKind.ClosingRound:
+                    case TokenKind.ClosingSquare:
+                    case TokenKind.ClosingCurly:
+                        depth--;
+                        break;
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private Expr ParseArrowLambda(bool allowTernaryBody)
+    {
+        Enter();
+        int l = Pos;
+        List<Parameter> parameters;
+        if (PeekIs(TokenKind.Identifier))
+        {
+            var id = Take();
+            var span = SpanOf(id.Start, id.End);
+            parameters = [new Parameter(ParameterKind.Normal, new AssignIdent(id.Token!.Text!, span), null, null, span)];
+        }
+        else
+        {
+            Expect(TokenKind.OpeningRound);
+            parameters = ParseParams(TokenKind.ClosingRound, allowTypes: false);
+            Expect(TokenKind.ClosingRound);
+        }
+        Expect(TokenKind.FatArrow);
+        var body = ParseLambdaBodyExpr(allowTernaryBody);
+        Leave();
+        return new LambdaExpr(parameters, body, SpanOf(l, _lastEnd), isArrow: true);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private Expr ParseArrowLambdaBody(int startPos, List<Parameter> parameters, bool allowTernaryBody)
+    {
+        Enter();
+        var body = ParseLambdaBodyExpr(allowTernaryBody);
+        Leave();
+        return new LambdaExpr(parameters, body, SpanOf(startPos, _lastEnd), isArrow: true);
     }
 
     // ==================== Pratt Expression Parser ====================
@@ -1082,7 +1263,7 @@ internal sealed class Parser
                 Advance();
                 // A condition may be a lambda (the grammar says `if Expression`), but not a ternary: `a if b else c` would clash
                 // with the next `if` clause, so a lambda's body here stops before any `if`, as in Go.
-                clauses.Add(new IfClause(PeekIs(TokenKind.Lambda) ? ParseLambdaNoCondition() : ParseOrTest()));
+                clauses.Add(new IfClause(ParseLambdaBodyExpr(allowTernaryBody: false)));
             }
             else
             {
@@ -1234,7 +1415,7 @@ internal sealed class Parser
             }
             case TokenKind.Identifier:
             {
-                // `ident = expr` (named) or a positional expression that starts with an identifier.
+                // `ident = expr` (named), `ident => expr` (arrow lambda), or a positional expression starting with an identifier.
                 var id = Take();
                 var span = SpanOf(id.Start, id.End);
                 string name = id.Token!.Text!;
@@ -1242,6 +1423,12 @@ internal sealed class Parser
                 {
                     var value = ParseTest();
                     return new NamedArgument(new AstString(name, span), value, SpanOf(l, _lastEnd));
+                }
+                if (Eat(TokenKind.FatArrow))
+                {
+                    var param = new Parameter(ParameterKind.Normal, new AssignIdent(name, span), null, null, span);
+                    var lam = ParseArrowLambdaBody(l, [param], allowTernaryBody: true);
+                    return new PositionalArgument(lam, SpanOf(l, _lastEnd));
                 }
                 // We already consumed the identifier: rebuild it and continue as a primary + infix + ternary.
                 Expr expr = new IdentExpr(name, span);

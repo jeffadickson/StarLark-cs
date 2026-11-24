@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Numerics;
 using Starlark.Eval;
 using Starlark.Syntax;
@@ -11,6 +12,9 @@ namespace Basic;
 /// </summary>
 public sealed class Machine
 {
+    private static readonly Dialect BasicDialect = Dialect.Standard with { EnableTopLevelStmt = true };
+    private static readonly ConcurrentDictionary<string, CompiledProgram> CompiledScripts = new(StringComparer.Ordinal);
+
     private readonly Interpreter _interpreter;
     private readonly Module _module;
     private readonly object? _state;
@@ -23,7 +27,7 @@ public sealed class Machine
     {
         _interpreter = new Interpreter
         {
-            Dialect = Dialect.Standard with { EnableTopLevelStmt = true },
+            Dialect = BasicDialect,
             // BASIC counts characters, not bytes: LEFT$("héllo", 2) is "hé", and MID$ or ASC must never land inside a character. The
             // library's default string element is the UTF-8 byte, where such a cut is an error, so this machine asks for UTF-16 units.
             StringElements = StringElements.Utf16,
@@ -32,8 +36,26 @@ public sealed class Machine
             MaxAllocatedBytes = 512L * 1024 * 1024,
             SourceLoader = id => Scripts.Read(id),
         };
-        _module = _interpreter.Execute("basic.star", Scripts.Read("basic.star") ?? throw new InvalidOperationException("basic.star is missing"));
+        if (_interpreter.Engine == Engine.Bytecode)
+        {
+            _interpreter.CompiledModuleLoader = id => GetCompiledScript(_interpreter, id);
+            var mainProgram = GetCompiledScript(_interpreter, "basic.star")
+                ?? throw new InvalidOperationException("basic.star is missing");
+            _module = _interpreter.Execute(mainProgram);
+        }
+        else
+        {
+            _module = _interpreter.Execute("basic.star", Scripts.Read("basic.star") ?? throw new InvalidOperationException("basic.star is missing"));
+        }
         _state = _interpreter.CallValue(_module.Globals["new_state"], []);
+    }
+
+    private static CompiledProgram? GetCompiledScript(Interpreter interp, string id)
+    {
+        if (CompiledScripts.TryGetValue(id, out var cached)) return cached;
+        var src = Scripts.Read(id);
+        if (src is null) return null;
+        return CompiledScripts.GetOrAdd(id, _ => interp.Compile(id, src));
     }
 
     private object? Call(string name, params object?[] args) => _interpreter.CallValue(_module.Globals[name], args);

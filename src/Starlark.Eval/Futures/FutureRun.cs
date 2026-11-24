@@ -60,6 +60,22 @@ public sealed record FutureLimits
     /// </summary>
     public bool? RunInline { get; init; }
 
+    /// <summary>
+    /// Queue script tasks for cooperative single-threaded execution without spawning OS worker threads.
+    /// Under <see cref="Interpreter.ExecuteAsync(string, string)"/>, tasks execute when collected (<c>get()</c>, <c>all_of()</c>,
+    /// <c>first_of()</c>, <c>parallel_map()</c>), yielding via <see cref="Task.Yield"/> between tasks so single-threaded
+    /// <see cref="SynchronizationContext"/> hosts (UI threads, Blazor WebAssembly) stay responsive.
+    /// </summary>
+    public bool RunCooperative { get; init; }
+
+    /// <summary>
+    /// Allow functions and lambdas that capture variables from an enclosing function frame to be passed to
+    /// <c>spawn</c> and <c>parallel_map</c> by taking a private, frozen deep-copy snapshot of each captured variable at
+    /// spawn time. Off by default (matching the strict <c>FUT-ISO-002</c> isolation rule); when enabled, captured values
+    /// are deep-copied and frozen just like explicit arguments, so tasks still share no mutable state with the spawner.
+    /// </summary>
+    public bool CaptureClosures { get; init; }
+
     /// <summary>True when this platform cannot start threads, so tasks must run inline.</summary>
     public static bool ThreadsUnavailable => OperatingSystem.IsBrowser() || OperatingSystem.IsWasi();
 }
@@ -74,13 +90,14 @@ public sealed record RunStats(long Spawns, int PeakLiveFutures, int PeakConcurre
 /// </summary>
 internal sealed class FutureRun : IDisposable
 {
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly List<StarFuture> _live = [];
     private readonly CancellationTokenSource _cts;
     private readonly CancellationToken _token;
     private readonly List<Thread> _workers = [];
     private readonly int _maxWorkers;
     private readonly BlockingCollection<Action> _queue = new();
+    private readonly Queue<Action> _cooperativeQueue = new();
     private int _disposed;
     private bool _closing;
     private long _spawns;
@@ -101,11 +118,48 @@ internal sealed class FutureRun : IDisposable
         // A dedicated, bounded set of threads, started on demand: script tasks never use the shared thread pool, so a
         // blocked task cannot starve the host, and tasks queue (rather than block the spawner) when every worker is busy.
         _maxWorkers = Math.Clamp(limits.MaxConcurrency, 1, FutureLimits.MaxWorkersCeiling);
-        _inline = limits.RunInline ?? FutureLimits.ThreadsUnavailable;
+        _cooperative = limits.RunCooperative;
+        _inline = !_cooperative && (limits.RunInline ?? FutureLimits.ThreadsUnavailable);
     }
 
-    /// <summary>True if tasks run on the spawning thread (see <see cref="FutureLimits.RunInline"/>).</summary>
+    /// <summary>True if tasks run eagerly on the spawning thread (see <see cref="FutureLimits.RunInline"/>).</summary>
     private readonly bool _inline;
+
+    /// <summary>True if tasks run cooperatively on the caller's thread without OS worker threads.</summary>
+    private readonly bool _cooperative;
+
+    public bool IsCooperative => _cooperative;
+
+    /// <summary>Runs queued cooperative tasks synchronously on the current thread until <paramref name="target"/> completes (or queue empties).</summary>
+    public void DrainCooperativeSync(StarFuture? target = null)
+    {
+        while (target is null || !target.IsDone)
+        {
+            Action? work;
+            lock (_gate)
+            {
+                if (_cooperativeQueue.Count == 0) break;
+                work = _cooperativeQueue.Dequeue();
+            }
+            work();
+        }
+    }
+
+    /// <summary>Runs queued cooperative tasks on the caller's scheduler, yielding between tasks so UI/WASM threads stay responsive.</summary>
+    public async Task DrainCooperativeAsync(StarFuture? target = null)
+    {
+        while (target is null || !target.IsDone)
+        {
+            Action? work;
+            lock (_gate)
+            {
+                if (_cooperativeQueue.Count == 0) break;
+                work = _cooperativeQueue.Dequeue();
+            }
+            await Task.Yield();
+            work();
+        }
+    }
 
     private void EnsureWorker()
     {
@@ -115,7 +169,9 @@ internal sealed class FutureRun : IDisposable
             // new thread (up to the cap); otherwise a task behind a long-running one would never start.
             int idle = _workers.Count - Volatile.Read(ref _running);
             if (_workers.Count >= _maxWorkers || _queue.Count <= idle) return;
-            var thread = new Thread(WorkerLoop, 16 * 1024 * 1024) { IsBackground = true, Name = "starlark-task-" + _workers.Count };
+            // Tree-walker tasks recurse on the C# stack and need 16 MB; bytecode VM tasks use heap frames, so 1 MB suffices.
+            int stackSize = Interpreter.Engine == Engine.Bytecode ? 1024 * 1024 : 16 * 1024 * 1024;
+            var thread = new Thread(WorkerLoop, stackSize) { IsBackground = true, Name = "starlark-task-" + _workers.Count };
             _workers.Add(thread);
             thread.Start();
         }
@@ -189,6 +245,11 @@ internal sealed class FutureRun : IDisposable
         var context = parent.ForTask(slice, _token);
         future.Context = context;
         future.Slice = slice;
+        if (_cooperative)
+        {
+            lock (_gate) _cooperativeQueue.Enqueue(() => RunTask(future, context, body));
+            return future;
+        }
         if (_inline)
         {
             // No worker threads: run the task now, on this thread. It has its own execution context, which RunTask enters

@@ -4,7 +4,7 @@ namespace Starlark.Syntax;
 public sealed record TypePath(IdentExpr First, IReadOnlyList<Spanned<string>> Rest);
 
 /// <summary>A validated type expression.</summary>
-public abstract record TypeNode(Span Span)
+public closed record TypeNode(Span Span)
 {
     public sealed record Ellipsis(Span S) : TypeNode(S);
     public sealed record Path(Span S, TypePath Value) : TypeNode(S);

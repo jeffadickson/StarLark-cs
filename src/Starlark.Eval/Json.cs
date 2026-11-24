@@ -17,7 +17,7 @@ public static class JsonModule
             var x = r.Required("x");
             r.Done();
             var sb = new StringBuilder();
-            Encode(sb, x, new HashSet<object>(ReferenceEqualityComparer.Instance), 0);
+            Encode(sb, x, [with(ReferenceEqualityComparer.Instance)], 0);
             return sb.ToString();
         })),
         new("decode", new Builtin("decode", (_, a, k) =>
@@ -57,7 +57,7 @@ public static class JsonModule
             string indent = r.OptStr("indent") ?? "\t";
             r.Done();
             var sb = new StringBuilder();
-            Encode(sb, x, new HashSet<object>(ReferenceEqualityComparer.Instance), 0);
+            Encode(sb, x, [with(ReferenceEqualityComparer.Instance)], 0);
             return Indent(sb.ToString(), prefix, indent);
         })),
     ]);
