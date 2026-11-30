@@ -11,12 +11,12 @@ namespace Starlark.Eval;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <see cref="ToStar"/> maps numbers, strings, enums (to their names), byte arrays, dictionaries, sequences and
+/// <see cref="ToStar(object?, bool)"/> maps numbers, strings, enums (to their names), byte arrays, dictionaries, sequences and
 /// delegates. Any other object becomes a <see cref="StarStruct"/> of its public readable properties, converted
 /// recursively. The result is a snapshot: later changes to the object are not seen by the script.
 /// </para>
 /// <para>
-/// <see cref="FromStar"/> goes the other way, converting a Starlark value to a requested CLR type. Structs, records and
+/// <see cref="FromStar(object?, Type)"/> goes the other way, converting a Starlark value to a requested CLR type. Structs, records and
 /// dicts bind to a class or <c>record</c> by property name (matching either the exact name or its snake_case form).
 /// </para>
 /// </remarks>
@@ -234,6 +234,20 @@ public static class Interop
                 bound[i] = running is null ? null : new ScriptThread(running, shownName);
                 set[i] = true;
             }
+            else if (parameters[i].ParameterType.IsGenericType && parameters[i].ParameterType.GetGenericTypeDefinition() == typeof(HostContext<>))
+            {
+                var expectedType = parameters[i].ParameterType.GetGenericArguments()[0];
+                var ctxValue = running is not null ? running.HostContext : interp.HostContext;
+                if (ctxValue is null || !expectedType.IsInstanceOfType(ctxValue))
+                {
+                    throw new StarlarkException(
+                        ctxValue is null
+                            ? $"Host function `{shownName}` requires a per-run host context of type '{expectedType.Name}'"
+                            : $"Host function `{shownName}` expected host context of type '{expectedType.Name}', got '{ctxValue.GetType().Name}'");
+                }
+                bound[i] = Activator.CreateInstance(parameters[i].ParameterType, ctxValue);
+                set[i] = true;
+            }
             else
             {
                 visible.Add(i);
@@ -391,7 +405,7 @@ public static class Interop
         return new StarStruct(fields);
     }
 
-    /// <summary>The deepest Starlark value <see cref="FromStar"/> and <see cref="FromStarNatural"/> convert; deeper (or cyclic) values are an error.</summary>
+    /// <summary>The deepest Starlark value <see cref="FromStar(object?, Type)"/> and <see cref="FromStarNatural(object?)"/> convert; deeper (or cyclic) values are an error.</summary>
     private const int MaxFromStarDepth = 200;
 
     /// <summary>Converts a Starlark value to a CLR value of the given type.</summary>

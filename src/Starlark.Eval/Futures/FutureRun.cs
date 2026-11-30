@@ -165,6 +165,7 @@ internal sealed class FutureRun : IDisposable
     {
         lock (_gate)
         {
+            if (_closing) return;
             // Idle workers are those not currently running a task. Queued work with no idle worker to take it needs a
             // new thread (up to the cap); otherwise a task behind a long-running one would never start.
             int idle = _workers.Count - Volatile.Read(ref _running);
@@ -257,7 +258,15 @@ internal sealed class FutureRun : IDisposable
             RunTask(future, context, body);
             return future;
         }
-        _queue.Add(() => RunTask(future, context, body));
+        try
+        {
+            _queue.Add(() => RunTask(future, context, body));
+        }
+        catch (InvalidOperationException)
+        {
+            future.Complete(null, LimitFailure ?? new OperationCanceledException(_token));
+            return future;
+        }
         EnsureWorker();
         return future;
     }

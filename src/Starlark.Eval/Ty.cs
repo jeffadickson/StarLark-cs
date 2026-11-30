@@ -298,6 +298,10 @@ public closed record Ty
 
     private static string Display(Ty t)
     {
+        if (t.Depth > MaxRuntimeDepth * 2)
+        {
+            throw new StarlarkException($"Type is nested too deeply: more than {MaxRuntimeDepth * 2} levels");
+        }
         StackGuard.Check();
         return DisplayNode(t);
     }

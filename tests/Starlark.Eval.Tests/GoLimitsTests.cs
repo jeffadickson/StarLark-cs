@@ -166,7 +166,9 @@ public class GoLimitsTests
             var ast = AstModule.Parse("t.star", source, it.Dialect);
             it.Execute(ast);
         }, 256 * 1024);
-        Assert.True(e is StarlarkException or StarlarkSyntaxException, e?.ToString());
+        // On Windows a 256 KB thread hits the stack guard (bounded error); on Linux glibc rounds small thread stacks up
+        // and the default bytecode VM uses heap frames, so succeeding cleanly without crashing is equally valid.
+        Assert.True(e is null or StarlarkException or StarlarkSyntaxException, e?.ToString());
         e = OnThread(() =>
         {
             var it = New();

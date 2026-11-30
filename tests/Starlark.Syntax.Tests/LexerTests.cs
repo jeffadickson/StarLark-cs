@@ -21,12 +21,14 @@ public class LexerTests
     [InlineData("f'''")]
     [InlineData("f'\ud800")]
     [InlineData("x = f'abc\ny = 1\n")]
-    public void UnterminatedFStringsTerminateWithAnError(string source)
+    public async Task UnterminatedFStringsTerminateWithAnError(string source)
     {
         var task = Task.Run(() => Lexer.LexAll(new CodeMap("t", source)));
-        Assert.True(task.Wait(TimeSpan.FromSeconds(5)), $"lexer did not terminate for {source.Replace("\n", "\\n")}");
-        Assert.Contains(task.Result, l => l.IsError);
-        Assert.Equal(1, task.Result.Count(l => l.IsError));
+        var finished = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.True(ReferenceEquals(task, finished), $"lexer did not terminate for {source.Replace("\n", "\\n")}");
+        var all = await task;
+        Assert.Contains(all, l => l.IsError);
+        Assert.Equal(1, all.Count(l => l.IsError));
     }
 
     [Fact]

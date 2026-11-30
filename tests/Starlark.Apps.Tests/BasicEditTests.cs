@@ -107,7 +107,7 @@ public class BasicEditTests
     public void BackspaceInCommandModeMovesLeft()
     {
         var (_, line) = Edit("PRINT \"HI\"", "6 \\b\\bDD");
-        Assert.Equal("PRI\"HI\"".Replace("PRI", "PRIN").Substring(0, 4) + "\"HI\"", "PRIN\"HI\"");
+        Assert.Equal("PRIN\"HI\"", "PRI\"HI\"".Replace("PRI", "PRIN").Substring(0, 4) + "\"HI\"");
         Assert.Equal("PRIN\"HI\"", line.Replace("T ", ""));
     }
 

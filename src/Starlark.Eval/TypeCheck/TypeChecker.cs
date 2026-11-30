@@ -1092,7 +1092,7 @@ public sealed class TypeChecker
         return CallResult(call, argTys, calleeTy, scope);
     }
 
-    /// <param name="calleeTy">The receiver's type for a method call, the callee's for a call of an expression, null for a name.</param>
+    /// <summary>Checks call arguments and infers the call result; <paramref name="calleeTy"/> is the receiver/callee type, or null for a name.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Ty CallResult(CallExpr call, Ty[] argTys, Ty? calleeTy, Scope scope)
     {

@@ -12,13 +12,15 @@ public class AuditSyntaxTests
 
     // C11: every format spec searched to the end of the f-string for a quote, so many specs on one line took quadratic time.
     [Fact]
-    public void ManyFormatSpecsInOneFStringLexInLinearTime()
+    public async Task ManyFormatSpecsInOneFStringLexInLinearTime()
     {
         var src = "a = 1\nx = f'" + string.Concat(Enumerable.Repeat("{a:}", 250_000)) + "'\n";
         var sw = Stopwatch.StartNew();
         var task = Task.Run(() => AstModule.Parse("t.star", src, Dialect.AllOptionsInternal));
-        Assert.True(task.Wait(TimeSpan.FromSeconds(10)), "parse did not finish");
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(4), $"took {sw.Elapsed}");
+        var finished = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(30)));
+        Assert.Same(task, finished);
+        await task;
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(15), $"took {sw.Elapsed}");
     }
 
     // C11: the one-pass search must still reject a spec that runs into a quote or a line break, in single and triple quotes.

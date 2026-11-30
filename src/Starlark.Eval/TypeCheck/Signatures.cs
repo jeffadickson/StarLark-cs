@@ -141,6 +141,19 @@ public static class BuiltinSignatures
                     "elems" or "elem_ords" or "codepoints" or "codepoint_ords" => Ty.Iterable,
                     _ => null,
                 };
+            case Ty.Name { TypeName: "bytes" }:
+                return method switch
+                {
+                    "upper" or "lower" or "capitalize" or "title" or "strip" or "lstrip" or "rstrip" or "replace" or "join"
+                        or "removeprefix" or "removesuffix" => Ty.Bytes,
+                    "startswith" or "endswith" or "isalpha" or "isdigit" or "isalnum" or "isspace" or "islower" or "isupper"
+                        or "istitle" => Ty.Bool,
+                    "find" or "rfind" or "index" or "rindex" or "count" => Ty.Int,
+                    "split" or "rsplit" or "splitlines" => new Ty.ListTy(Ty.Bytes),
+                    "partition" or "rpartition" => new Ty.TupleTy([Ty.Bytes, Ty.Bytes, Ty.Bytes]),
+                    "elems" => Ty.Iterable,
+                    _ => null,
+                };
             case Ty.ListTy l:
                 return method switch
                 {

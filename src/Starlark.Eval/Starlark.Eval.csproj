@@ -9,12 +9,20 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <Features>runtime-async=on</Features>
+    <IsPackable>true</IsPackable>
+    <PackageId>Starlark.Eval</PackageId>
+    <Description>Deterministic Starlark bytecode VM, static type checker, typed .NET interop, resource budgets, and cooperative futures for .NET 11.</Description>
+    <PackageTags>starlark;bytecode-vm;interpreter;scripting;futures;sandbox;dotnet</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- The int size cap and digit conversion, shared with the lexer (an internal class of each assembly). -->
     <Compile Include="..\Starlark.Syntax\BigIntText.cs" Link="BigIntText.cs" />
     <EmbeddedResource Include="Lib\**\*.star" LogicalName="std/%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>

@@ -12,15 +12,46 @@ public sealed record CallFrame(string Name, string Position, int Line, int Colum
 }
 
 /// <summary>
+/// Injectable parameter wrapper for <see cref="Interpreter.Register"/> that delivers the per-run host context
+/// (supplied via <see cref="Interpreter.HostContext"/> or <see cref="Interpreter.Execute(string, string, object?)"/>)
+/// without exposing a script-visible parameter or requiring per-run closures (<c>HOST-RUN-004</c>).
+/// </summary>
+/// <typeparam name="T">Expected CLR type of the per-run host state.</typeparam>
+public sealed class HostContext<T>(T value)
+{
+    /// <summary>The host state attached to the current run.</summary>
+    public T Value { get; } = value;
+}
+
+/// <summary>
+/// Read-only snapshot of every name, dialect flag, and loader visible to scripts on an <see cref="Interpreter"/>,
+/// enabling hosts to audit the exposed surface before running untrusted code (<c>HOST-SAFE-005</c>).
+/// </summary>
+/// <param name="UniverseNames">Sorted list of every global name visible in the universe (built-ins, extensions, and host registrations).</param>
+/// <param name="HostNames">Sorted list of names explicitly registered or defined by the host.</param>
+/// <param name="Dialect">Active language dialect configuration.</param>
+/// <param name="HasSourceLoader">True when <see cref="Interpreter.SourceLoader"/> is configured.</param>
+/// <param name="HasAsyncSourceLoader">True when <see cref="Interpreter.AsyncSourceLoader"/> is configured.</param>
+/// <param name="HasCompiledModuleLoader">True when <see cref="Interpreter.CompiledModuleLoader"/> is configured.</param>
+public sealed record InterpreterCapabilities(
+    IReadOnlyList<string> UniverseNames,
+    IReadOnlyList<string> HostNames,
+    Syntax.Dialect Dialect,
+    bool HasSourceLoader,
+    bool HasAsyncSourceLoader,
+    bool HasCompiledModuleLoader);
+
+/// <summary>
 /// The thread of execution that is running a script: the .NET counterpart of Go's <c>starlark.Thread</c>. It gives host code
 /// (functions registered with <see cref="Interpreter.Register"/> or <see cref="Interpreter.Define(string, Func{Interpreter, IReadOnlyList{object?}, IReadOnlyList{KeyValuePair{string, object?}}, object?})"/>)
-/// the name, step count, call stack and thread-local storage of the run that called them.
+/// the name, step count, call stack, per-run host context and thread-local storage of the run that called them.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Obtain one by declaring a <c>ScriptThread</c> parameter on a registered function (the script does not see it, as with
-/// <see cref="Interpreter"/> and <see cref="CancellationToken"/>), or from <see cref="Interpreter.CurrentThread"/> inside
-/// any host call. A thread is only meaningful while its run is in progress and only on the thread that is running the script.
+/// <see cref="Interpreter"/>, <see cref="CancellationToken"/>, and <see cref="HostContext{T}"/>), or from
+/// <see cref="Interpreter.CurrentThread"/> inside any host call. A thread is only meaningful while its run is in progress
+/// and only on the thread that is running the script.
 /// The call stack, the frames and the thread-locals, and setting <see cref="Name"/>, give an <see cref="InvalidOperationException"/>
 /// afterwards or from another thread. The plain readings <see cref="Name"/>, <see cref="Steps"/> and <see cref="MaxSteps"/> do
 /// not check: afterwards they show the values the run ended with, and from another thread a value that may be out of date.
@@ -64,6 +95,35 @@ public sealed class ScriptThread
             Check();
             _context.Name = value;
         }
+    }
+
+    /// <summary>
+    /// Per-run host state attached via <see cref="Interpreter.HostContext"/> or
+    /// <see cref="Interpreter.Execute(string, string, object?)"/>. Scripts cannot see it.
+    /// </summary>
+    public object? HostContext
+    {
+        get
+        {
+            Check();
+            return _context.HostContext;
+        }
+        set
+        {
+            Check();
+            _context.HostContext = value;
+        }
+    }
+
+    /// <summary>Returns the per-run <see cref="HostContext"/> typed as <typeparamref name="T"/>, or throws if missing or incompatible.</summary>
+    public T GetHostContext<T>()
+    {
+        Check();
+        if (_context.HostContext is T typed) return typed;
+        throw new InvalidOperationException(
+            _context.HostContext is null
+                ? $"No host context of type '{typeof(T).Name}' is attached to the current run"
+                : $"Host context is of type '{_context.HostContext.GetType().Name}', expected '{typeof(T).Name}'");
     }
 
     /// <summary>The interpreter this thread belongs to.</summary>

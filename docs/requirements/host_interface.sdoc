@@ -212,12 +212,13 @@ VERIFICATION: ExampleProgramTests
 
 [REQUIREMENT]
 UID: HOST-RUN-004
-STATUS: Open
+STATUS: Implemented
 TITLE: Per-run host context
 STATEMENT: >>>
 A registered function shall be able to receive host state for the current run, the analogue of Evaluator.extra, without
 capturing it in a closure, so one registered function can serve many runs.
 <<<
+VERIFICATION: HostCapabilitiesAndContextTests.PerRunHostContextServesMultipleRunsAndFuturesTasks
 
 [REQUIREMENT]
 UID: HOST-RUN-005
@@ -237,6 +238,17 @@ STATEMENT: >>>
 A module that has been loaded and frozen shall be callable from many threads at once without data races.
 <<<
 VERIFICATION: FrozenModuleConcurrencyTests; FuturesAbuseTests.ConcurrentRunsOnOneInterpreter
+
+[REQUIREMENT]
+UID: HOST-RUN-007
+STATUS: Implemented
+TITLE: Bytecode VM, precompilation, optional JIT and debugging hooks
+STATEMENT: >>>
+The default execution engine shall be a heap-frame bytecode VM supporting compile-once CompiledProgram execution,
+optional Tier-2 CIL JIT compilation (Starlark.Jit), build-time source generation (Starlark.Generator), and zero-overhead
+debugger and profiler hooks (IVmDebugger, VmProfiler), matching the reference tree walker identically.
+<<<
+VERIFICATION: VmTests, Starlark.Fuzz.Tests
 
 [/SECTION]
 
@@ -330,20 +342,22 @@ VERIFICATION: MemoryLimitTests
 
 [REQUIREMENT]
 UID: HOST-SAFE-005
-STATUS: Open
+STATUS: Implemented
 TITLE: Capability listing
 STATEMENT: >>>
 The host shall be able to list every name visible to a script before the run, so the exposed surface can be reviewed.
 <<<
+VERIFICATION: HostCapabilitiesAndContextTests.CapabilityListingReportsAllExposedNamesAndLoaders
 
 [REQUIREMENT]
 UID: HOST-SAFE-006
-STATUS: Open
+STATUS: Implemented
 TITLE: No ambient authority
 STATEMENT: >>>
 With no host registrations, a script shall have no access to the file system, network, environment, clock or process.
 A test shall enumerate the default universe to prove it.
 <<<
+VERIFICATION: HostCapabilitiesAndContextTests.DefaultUniverseHasNoAmbientAuthority
 
 [/SECTION]
 

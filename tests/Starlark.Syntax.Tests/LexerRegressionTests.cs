@@ -31,7 +31,7 @@ public class LexerRegressionTests
     /// The lexer itself throws if it stalls, so a stall shows up as an exception instead of an endless loop.
     /// </summary>
     [Fact]
-    public void EveryShortFStringLikeInputLexesToTheEnd()
+    public async Task EveryShortFStringLikeInputLexesToTheEnd()
     {
         const string alphabet = "f'\"{}:!x\n([";
         var buffer = new char[5];
@@ -60,7 +60,9 @@ public class LexerRegressionTests
             }
         }
         var task = Task.Run(() => Walk(0));
-        Assert.True(task.Wait(TimeSpan.FromSeconds(60)), "exhaustive lexing did not finish");
+        var finished = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(60)));
+        Assert.Same(task, finished);
+        await task;
         Assert.True(count > 100_000);
     }
 }

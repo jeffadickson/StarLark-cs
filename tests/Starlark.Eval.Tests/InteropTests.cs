@@ -80,7 +80,7 @@ public class InteropTests
     public void HostExceptionsBecomeScriptErrorsAndLimitsPassThrough()
     {
         var it = New();
-        it.Register("boom", () => { if (true) throw new InvalidOperationException("nope"); return 0; });
+        it.Register("boom", new Func<int>(() => throw new InvalidOperationException("nope")));
         Assert.Contains("Host function", Assert.Throws<StarlarkException>(() => it.Execute("t", "boom()\n")).RawMessage);
     }
 

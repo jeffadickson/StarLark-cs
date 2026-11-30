@@ -68,14 +68,20 @@ limits can end the process.
   **This differs from Rust**, which reports "left-hand-side of assignment must take the form `a`, `a.b` or `a[b]`"; the shared
   conformance chunk `go/dict.star:89` and a grammar test were changed to expect Go's behaviour. A subscript with three or more
   elements is still a syntax error. A lambda is accepted as a comprehension condition (`[x for x in y if lambda: 0]`), as in Go. Error
-  messages are worded differently in many places (the same difference as from the Rust and Java suites), and `bytes` has none of
-  the string-like methods. A string cut inside a UTF-8 character cannot exist here (slicing it is an error), so Go's
-  `ord("Й"[1:]) == 0xFFFD` has no equivalent; a lone UTF-16 surrogate reads as U+FFFD.
+  messages are worded differently in many places (the same difference as from the Rust and Java suites). A string cut inside a UTF-8
+  character cannot exist here (slicing it is an error), so Go's `ord("Й"[1:]) == 0xFFFD` has no equivalent; a lone UTF-16 surrogate
+  reads as U+FFFD.
 
-## Not implemented
+## Extensions beyond the strict specification
 
-- `bytes` has the operations the spec lists (`elems`, indexing, slicing, `+`, `in`, comparisons) but not the
-  extra string-like methods that the spec marks as TODO.
+- `bytes` implements ASCII string-like methods (`upper`, `lower`, `capitalize`, `title`, `isalpha`, `isdigit`,
+  `isalnum`, `isspace`, `islower`, `isupper`, `istitle`, `strip`, `lstrip`, `rstrip`, `startswith`, `endswith`,
+  `removeprefix`, `removesuffix`, `find`, `rfind`, `index`, `rindex`, `count`, `replace`, `join`, `split`, `rsplit`,
+  `splitlines`, `partition`, `rpartition`) in addition to `elems`, all bounded by `MaxAllocatedBytes` (`LANG-LIB-004`).
+- `Dialect.EnableArrowLambda` enables concise arrow-lambda syntax (`x => x + 1`, `(a, b = 1) => a + b`, `() => 42`)
+  desugared directly to `LambdaExpr`. Off by default (`Dialect.Standard`).
+- `FutureLimits.CaptureClosures` allows closures over enclosing function frames to cross to futures tasks via a private
+  frozen value snapshot at spawn time. Off by default (`FUT-ISO-002` strict mode).
 
 ## Embedding
 

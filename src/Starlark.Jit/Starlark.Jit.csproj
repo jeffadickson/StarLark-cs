@@ -9,6 +9,16 @@
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <IsPackable>true</IsPackable>
+    <PackageId>Starlark.Jit</PackageId>
+    <Description>Optional Tier-2 CIL DynamicMethod JIT compiler for hot Starlark.Eval bytecode VM functions and closures.</Description>
+    <PackageTags>starlark;jit;cil;bytecode-vm;performance;dotnet</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

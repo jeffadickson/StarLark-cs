@@ -22,6 +22,7 @@ internal sealed class ExecutionContext
     {
         Interpreter = interpreter;
         Name = interpreter.ThreadName;
+        HostContext = interpreter.HostContext;
         SeedLocals(interpreter.ThreadLocals);
         MaxSteps = interpreter.MaxSteps;
         ReportedMaxSteps = interpreter.MaxSteps;
@@ -73,6 +74,7 @@ internal sealed class ExecutionContext
     {
         Interpreter = parent.Interpreter;
         Name = parent.Name;
+        HostContext = parent.HostContext;
         SeedLocals(parent._locals);
         MaxSteps = maxSteps;
         ReportedMaxSteps = parent.ReportedMaxSteps;
@@ -87,6 +89,9 @@ internal sealed class ExecutionContext
         Output = [];
         Run = parent.Run;
     }
+
+    /// <summary>Per-run host state attached via <see cref="Interpreter.HostContext"/> or <see cref="Interpreter.Execute(string, string, object?)"/>.</summary>
+    public object? HostContext { get; set; }
 
     /// <summary>True for a task: it may not spawn, collect, or load.</summary>
     public bool IsTask { get; }
@@ -166,8 +171,6 @@ internal sealed class ExecutionContext
 
     private int _poll;
     private long _ticks;
-
-    /// <summary>Tells the dispose protocol which context to clean up. Set by <see cref="Enter"/>.</summary>
 
     // ---------------------------------------------------------------- the live call stack, thread name and locals
 
@@ -286,7 +289,7 @@ internal sealed class ExecutionContext
     }
 
     /// <summary>
-    /// Installs <paramref name="context"/> unless this thread already runs a script for the same interpreter, in which
+    /// Installs a fresh context for <paramref name="interpreter"/> unless this thread already runs a script for the same interpreter, in which
     /// case the running context is reused (a nested call shares the outer call's budgets). The result does nothing on
     /// disposal when nothing was installed.
     /// </summary>

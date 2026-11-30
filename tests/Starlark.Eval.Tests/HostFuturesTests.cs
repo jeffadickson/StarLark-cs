@@ -175,7 +175,7 @@ public class HostFuturesTests
 
     /// <summary>Ending the run cancels the token handed to a host operation that is still running.</summary>
     [Fact]
-    public void EndingTheRunCancelsPendingHostOperations()
+    public async Task EndingTheRunCancelsPendingHostOperations()
     {
         var cancelled = new TaskCompletionSource<bool>();
         var started = new ManualResetEventSlim(false);
@@ -189,7 +189,8 @@ public class HostFuturesTests
         }, asFuture: true);
         Assert.ThrowsAny<Exception>(() => WithTimeout(() => it.Execute("t", "def run():\n    return hang().get()\n\nrun()\n")));
         Assert.True(started.Wait(2000));
-        Assert.True(cancelled.Task.Wait(5000), "the host operation was never cancelled");
+        var finished = await Task.WhenAny(cancelled.Task, Task.Delay(5000));
+        Assert.True(ReferenceEquals(cancelled.Task, finished), "the host operation was never cancelled");
     }
 
     /// <summary>The checker types an asFuture function as returning a future, and a plain one as returning its value.</summary>

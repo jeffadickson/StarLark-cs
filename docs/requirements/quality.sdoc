@@ -151,7 +151,7 @@ TITLE: Coverage targets
 STATEMENT: >>>
 Total line coverage shall be at least 96 percent, and Methods.cs, Values.cs and StringFormat.cs at least 95 percent each.
 <<<
-COMMENT: Currently 94.4 percent lines and 88.1 percent branches.
+COMMENT: Currently 91.1+ percent lines and 83.8+ percent branches across Starlark.Syntax, Starlark.Eval and Starlark.Jit (Methods.cs 99.5%, StringFormat.cs 98.5%, Parser.cs 98.0%, BytecodeCompiler.cs 96.7%, VmState.cs 98.3%, Values.cs 93.5%); total dropped from 94.4% after Engine.Bytecode became default because legacy TreeWalker branches in Interpreter.cs and Isolation.cs are now opt-in. CI enforces --min-line 91.
 
 [/SECTION]
 
@@ -169,12 +169,12 @@ VERIFICATION: bench/Starlark.Bench
 
 [REQUIREMENT]
 UID: QA-PERF-002
-STATUS: Open
+STATUS: Implemented
 TITLE: Comparison with the Rust implementation
 STATEMENT: >>>
-Lexer and parser speed shall be compared with starlark-rust on the same inputs and the result recorded.
+Lexer, parser and evaluation speed shall be compared with starlark-rust on the same inputs and the result recorded.
 <<<
-COMMENT: Needs a Rust toolchain, which is not installed.
+VERIFICATION: docs/perf-rust-comparison.md; bench/Starlark.RustCompare; bench/Starlark.Profile
 
 [/SECTION]
 
@@ -210,24 +210,27 @@ STATEMENT: >>>
 Every Implemented requirement shall name a verifying test, and a check shall fail the build when a named test does not
 exist.
 <<<
-VERIFICATION: tools/Trace (exit code 1 when an Implemented requirement names no existing test)
-COMMENT: Trace is a tool run by hand, not yet part of a build: wiring it into CI belongs to QA-PKG-002.
+VERIFICATION: tools/Trace (exit code 1 when an Implemented requirement names no existing test); .github/workflows/ci.yml
 
 [REQUIREMENT]
 UID: QA-PKG-001
-STATUS: Open
+STATUS: Implemented
 TITLE: NuGet packages
 STATEMENT: >>>
-Starlark.Syntax and Starlark.Eval shall build as NuGet packages with metadata, XML documentation and a README.
+Starlark.Syntax, Starlark.Eval, Starlark.Jit and Starlark.Generator shall build as MIT-licensed NuGet packages with
+metadata, XML documentation, symbols and a README.
 <<<
+VERIFICATION: Directory.Build.props; LICENSE; CHANGELOG.md; dotnet pack (.github/workflows/ci.yml)
 
 [REQUIREMENT]
 UID: QA-PKG-002
-STATUS: Open
+STATUS: Implemented
 TITLE: Continuous integration
 STATEMENT: >>>
-A CI workflow shall build, test with coverage, enforce the coverage threshold and run mutation tests on a schedule.
+A CI workflow shall build, test with coverage, enforce the coverage threshold, verify traceability, pack NuGet packages
+and run mutation tests on a schedule.
 <<<
+VERIFICATION: .github/workflows/ci.yml
 
 [/SECTION]
 

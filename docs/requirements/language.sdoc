@@ -233,12 +233,14 @@ VERIFICATION: ExampleProgramTests (25-40, 51-56), FormatSpecTests, FormatUnicode
 
 [REQUIREMENT]
 UID: LANG-LIB-004
-STATUS: Open
+STATUS: Implemented
 TITLE: Bytes methods
 STATEMENT: >>>
-bytes shall provide the string-like methods of the specification beyond elems, once the specification defines them.
+bytes shall provide string-like ASCII methods beyond elems (case conversion, classification, strip, startswith/endswith,
+removeprefix/removesuffix, find/rfind/index/rindex/count, replace, join, split/rsplit/splitlines, partition/rpartition)
+respecting memory budgets and static type checking.
 <<<
-COMMENT: The specification marks these as TODO; see docs/DEVIATIONS.md.
+VERIFICATION: BytesMethodsTests
 
 [REQUIREMENT]
 UID: LANG-LIB-006

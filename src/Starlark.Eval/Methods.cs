@@ -543,9 +543,395 @@ public static class Methods
 
     // ---------------------------------------------------------------- bytes
 
+    private static bool IsAsciiSpace(byte b) => b is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r' or 0x0B or 0x0C;
+    private static bool IsAsciiUpper(byte b) => b is >= (byte)'A' and <= (byte)'Z';
+    private static bool IsAsciiLower(byte b) => b is >= (byte)'a' and <= (byte)'z';
+    private static bool IsAsciiAlpha(byte b) => IsAsciiUpper(b) || IsAsciiLower(b);
+    private static bool IsAsciiDigit(byte b) => b is >= (byte)'0' and <= (byte)'9';
+    private static byte ToAsciiUpper(byte b) => IsAsciiLower(b) ? (byte)(b - 32) : b;
+    private static byte ToAsciiLower(byte b) => IsAsciiUpper(b) ? (byte)(b + 32) : b;
+
+    private static byte[] RequireBytes(object? v, string name) =>
+        v is StarBytes b ? b.Value : throw Err.Param(name, "bytes", v);
+
+    private static StarList BytesList(IEnumerable<byte[]> xs) => new(xs.Select(x => (object?)new StarBytes(x)));
+
     private static void RegisterBytes()
     {
-        BytesMethods["elems"] = (_, self, a) => { a.Done(); return new StarElems(self); };
+        var m = BytesMethods;
+        m["elems"] = (_, self, a) => { a.Done(); return new StarElems(self); };
+
+        m["upper"] = (_, self, a) =>
+        {
+            a.Done();
+            var src = ((StarBytes)self).Value;
+            var dst = new byte[src.Length];
+            for (int i = 0; i < src.Length; i++) dst[i] = ToAsciiUpper(src[i]);
+            return new StarBytes(dst);
+        };
+        m["lower"] = (_, self, a) =>
+        {
+            a.Done();
+            var src = ((StarBytes)self).Value;
+            var dst = new byte[src.Length];
+            for (int i = 0; i < src.Length; i++) dst[i] = ToAsciiLower(src[i]);
+            return new StarBytes(dst);
+        };
+        m["capitalize"] = (_, self, a) =>
+        {
+            a.Done();
+            var src = ((StarBytes)self).Value;
+            if (src.Length == 0) return self;
+            var dst = new byte[src.Length];
+            dst[0] = ToAsciiUpper(src[0]);
+            for (int i = 1; i < src.Length; i++) dst[i] = ToAsciiLower(src[i]);
+            return new StarBytes(dst);
+        };
+        m["title"] = (_, self, a) =>
+        {
+            a.Done();
+            var src = ((StarBytes)self).Value;
+            var dst = new byte[src.Length];
+            bool prevLetter = false;
+            for (int i = 0; i < src.Length; i++)
+            {
+                bool letter = IsAsciiAlpha(src[i]);
+                dst[i] = letter ? (prevLetter ? ToAsciiLower(src[i]) : ToAsciiUpper(src[i])) : src[i];
+                prevLetter = letter;
+            }
+            return new StarBytes(dst);
+        };
+
+        m["isalpha"] = (_, self, a) => { a.Done(); var s = ((StarBytes)self).Value; return s.Length > 0 && s.All(IsAsciiAlpha); };
+        m["isdigit"] = (_, self, a) => { a.Done(); var s = ((StarBytes)self).Value; return s.Length > 0 && s.All(IsAsciiDigit); };
+        m["isalnum"] = (_, self, a) => { a.Done(); var s = ((StarBytes)self).Value; return s.Length > 0 && s.All(b => IsAsciiAlpha(b) || IsAsciiDigit(b)); };
+        m["isspace"] = (_, self, a) => { a.Done(); var s = ((StarBytes)self).Value; return s.Length > 0 && s.All(IsAsciiSpace); };
+        m["islower"] = (_, self, a) =>
+        {
+            a.Done();
+            var s = ((StarBytes)self).Value;
+            bool any = false;
+            foreach (byte b in s)
+            {
+                if (IsAsciiUpper(b)) return false;
+                if (IsAsciiLower(b)) any = true;
+            }
+            return any;
+        };
+        m["isupper"] = (_, self, a) =>
+        {
+            a.Done();
+            var s = ((StarBytes)self).Value;
+            bool any = false;
+            foreach (byte b in s)
+            {
+                if (IsAsciiLower(b)) return false;
+                if (IsAsciiUpper(b)) any = true;
+            }
+            return any;
+        };
+        m["istitle"] = (_, self, a) =>
+        {
+            a.Done();
+            var s = ((StarBytes)self).Value;
+            bool anyCased = false, prevCased = false;
+            foreach (byte b in s)
+            {
+                bool cased = IsAsciiAlpha(b);
+                if (cased)
+                {
+                    anyCased = true;
+                    if (!prevCased && !IsAsciiUpper(b)) return false;
+                    if (prevCased && !IsAsciiLower(b)) return false;
+                }
+                prevCased = cased;
+            }
+            return anyCased;
+        };
+
+        m["strip"] = (_, self, a) => StripBytes(((StarBytes)self).Value, a, left: true, right: true);
+        m["lstrip"] = (_, self, a) => StripBytes(((StarBytes)self).Value, a, left: true, right: false);
+        m["rstrip"] = (_, self, a) => StripBytes(((StarBytes)self).Value, a, left: false, right: true);
+
+        m["startswith"] = (_, self, a) => StartsEndsBytes(((StarBytes)self).Value, a, starts: true);
+        m["endswith"] = (_, self, a) => StartsEndsBytes(((StarBytes)self).Value, a, starts: false);
+
+        m["removeprefix"] = (_, self, a) =>
+        {
+            var s = ((StarBytes)self).Value;
+            var p = RequireBytes(a.Required("x"), "x");
+            a.Done();
+            return s.AsSpan().StartsWith(p) ? new StarBytes(s[p.Length..]) : self;
+        };
+        m["removesuffix"] = (_, self, a) =>
+        {
+            var s = ((StarBytes)self).Value;
+            var p = RequireBytes(a.Required("x"), "x");
+            a.Done();
+            return s.AsSpan().EndsWith(p) ? new StarBytes(s[..^p.Length]) : self;
+        };
+
+        m["find"] = (_, self, a) => FindBytes(((StarBytes)self).Value, a, last: false, mustExist: false);
+        m["rfind"] = (_, self, a) => FindBytes(((StarBytes)self).Value, a, last: true, mustExist: false);
+        m["index"] = (_, self, a) => FindBytes(((StarBytes)self).Value, a, last: false, mustExist: true);
+        m["rindex"] = (_, self, a) => FindBytes(((StarBytes)self).Value, a, last: true, mustExist: true);
+
+        m["count"] = (_, self, a) =>
+        {
+            var s = ((StarBytes)self).Value;
+            var sub = RequireBytes(a.Required("sub"), "sub");
+            var (st, en) = Bounds(a, s.Length);
+            a.Done();
+            if (st > en) return BigInteger.Zero;
+            var slice = s.AsSpan(st, en - st);
+            if (sub.Length == 0) return new BigInteger(slice.Length + 1);
+            int count = 0, pos = 0;
+            while (pos <= slice.Length - sub.Length)
+            {
+                int idx = slice[pos..].IndexOf(sub);
+                if (idx < 0) break;
+                count++;
+                pos += idx + sub.Length;
+            }
+            return new BigInteger(count);
+        };
+
+        m["replace"] = (_, self, a) =>
+        {
+            var s = ((StarBytes)self).Value;
+            var old = RequireBytes(a.Required("old"), "old");
+            var neu = RequireBytes(a.Required("new"), "new");
+            var cnt = a.OptInt("count");
+            a.Done();
+            int max = cnt is { } c && c >= 0 ? (int)BigInteger.Min(c, int.MaxValue) : -1;
+            var buf = new List<byte>(s.Length);
+            int pos = 0, done = 0;
+            while (max < 0 || done < max)
+            {
+                int idx;
+                if (old.Length == 0)
+                {
+                    idx = pos <= s.Length ? pos : -1;
+                }
+                else
+                {
+                    int rel = s.AsSpan(pos).IndexOf(old);
+                    idx = rel < 0 ? -1 : pos + rel;
+                }
+                if (idx < 0) break;
+                MemoryBudget.CheckElements((long)buf.Count + (idx - pos) + neu.Length + 1, 1);
+                for (int i = pos; i < idx; i++) buf.Add(s[i]);
+                buf.AddRange(neu);
+                if (old.Length == 0)
+                {
+                    if (idx < s.Length) buf.Add(s[idx]);
+                    pos = idx + 1;
+                }
+                else
+                {
+                    pos = idx + old.Length;
+                }
+                done++;
+            }
+            if (pos < s.Length)
+            {
+                MemoryBudget.CheckElements((long)buf.Count + (s.Length - pos), 1);
+                for (int i = pos; i < s.Length; i++) buf.Add(s[i]);
+            }
+            return new StarBytes(buf.ToArray());
+        };
+
+        m["join"] = (_, self, a) =>
+        {
+            var iterable = a.Required("elements");
+            a.Done();
+            var sep = ((StarBytes)self).Value;
+            var buf = new List<byte>();
+            bool first = true;
+            foreach (var x in Ops.IterateStepped(iterable))
+            {
+                var p = RequireBytes(x, "elements");
+                MemoryBudget.CheckElements((long)buf.Count + p.Length + (first ? 0 : sep.Length), 1);
+                if (!first) buf.AddRange(sep);
+                buf.AddRange(p);
+                first = false;
+            }
+            return new StarBytes(buf.ToArray());
+        };
+
+        m["split"] = (_, self, a) => SplitBytes(((StarBytes)self).Value, a, right: false);
+        m["rsplit"] = (_, self, a) => SplitBytes(((StarBytes)self).Value, a, right: true);
+
+        m["splitlines"] = (_, self, a) =>
+        {
+            var s = ((StarBytes)self).Value;
+            bool keep = a.Bool("keepends", false);
+            a.Done();
+            var lines = new List<byte[]>();
+            int start = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] == (byte)'\n' || s[i] == (byte)'\r')
+                {
+                    int end = i;
+                    if (s[i] == (byte)'\r' && i + 1 < s.Length && s[i + 1] == (byte)'\n') i++;
+                    lines.Add(keep ? s[start..(i + 1)] : s[start..end]);
+                    start = i + 1;
+                }
+            }
+            if (start < s.Length) lines.Add(s[start..]);
+            return BytesList(lines);
+        };
+
+        m["partition"] = (_, self, a) => PartitionBytes(((StarBytes)self).Value, a, last: false);
+        m["rpartition"] = (_, self, a) => PartitionBytes(((StarBytes)self).Value, a, last: true);
+    }
+
+    private static object StripBytes(byte[] s, ArgReader a, bool left, bool right)
+    {
+        var cutArg = a.Optional("cutset");
+        a.Done();
+        int st = 0, en = s.Length;
+        if (cutArg is null)
+        {
+            if (left) while (st < en && IsAsciiSpace(s[st])) st++;
+            if (right) while (en > st && IsAsciiSpace(s[en - 1])) en--;
+            return new StarBytes(s[st..en]);
+        }
+        var cutBytes = RequireBytes(cutArg, "cutset");
+        Span<bool> table = stackalloc bool[256];
+        foreach (byte b in cutBytes) table[b] = true;
+        if (left) while (st < en && table[s[st]]) st++;
+        if (right) while (en > st && table[s[en - 1]]) en--;
+        return new StarBytes(s[st..en]);
+    }
+
+    private static object StartsEndsBytes(byte[] s, ArgReader a, bool starts)
+    {
+        var arg = a.Required(starts ? "prefix" : "suffix");
+        var (st, en) = Bounds(a, s.Length);
+        a.Done();
+        bool Test(byte[] p)
+        {
+            if (st > en) return false;
+            var slice = s.AsSpan(st, en - st);
+            return starts ? slice.StartsWith(p) : slice.EndsWith(p);
+        }
+        switch (arg)
+        {
+            case StarBytes b: return Test(b.Value);
+            case StarTuple t:
+                foreach (var x in t.Items)
+                {
+                    if (x is not StarBytes) throw Err.Param(starts ? "prefix" : "suffix", "bytes", x);
+                }
+                return t.Items.Any(x => Test(((StarBytes)x!).Value));
+            default:
+                throw Err.Param(starts ? "prefix" : "suffix", "bytes or tuple of bytes", arg);
+        }
+    }
+
+    private static object FindBytes(byte[] s, ArgReader a, bool last, bool mustExist)
+    {
+        var sub = RequireBytes(a.Required("sub"), "sub");
+        var (st, en) = Bounds(a, s.Length);
+        a.Done();
+        int idx = -1;
+        if (st <= en)
+        {
+            var slice = s.AsSpan(st, en - st);
+            int rel = last ? slice.LastIndexOf(sub) : slice.IndexOf(sub);
+            if (rel >= 0) idx = st + rel;
+        }
+        if (idx < 0)
+        {
+            if (mustExist) throw new StarlarkException("Subsequence not found in bytes");
+            return new BigInteger(-1);
+        }
+        return new BigInteger(idx);
+    }
+
+    private static object PartitionBytes(byte[] s, ArgReader a, bool last)
+    {
+        var sep = RequireBytes(a.Required("x"), "x");
+        a.Done();
+        if (sep.Length == 0) throw new StarlarkException("Empty separator cannot be used for partitioning");
+        int idx = last ? s.AsSpan().LastIndexOf(sep) : s.AsSpan().IndexOf(sep);
+        if (idx < 0)
+        {
+            var empty = new StarBytes([]);
+            return last ? new StarTuple([empty, empty, new StarBytes(s)]) : new StarTuple([new StarBytes(s), empty, empty]);
+        }
+        return new StarTuple([new StarBytes(s[..idx]), new StarBytes(sep), new StarBytes(s[(idx + sep.Length)..])]);
+    }
+
+    private static object SplitBytes(byte[] s, ArgReader a, bool right)
+    {
+        var sepArg = a.Optional("sep");
+        var maxArg = a.OptInt("maxsplit");
+        a.Done();
+        int max = maxArg is { } mx && mx >= 0 ? (int)BigInteger.Min(mx, int.MaxValue) : -1;
+
+        if (sepArg is null)
+        {
+            var result = new List<byte[]>();
+            if (!right)
+            {
+                int i = 0;
+                while (true)
+                {
+                    while (i < s.Length && IsAsciiSpace(s[i])) i++;
+                    if (i >= s.Length) break;
+                    if (max >= 0 && result.Count == max) { result.Add(s[i..]); return BytesList(result); }
+                    int st = i;
+                    while (i < s.Length && !IsAsciiSpace(s[i])) i++;
+                    result.Add(s[st..i]);
+                }
+                return BytesList(result);
+            }
+            int j = s.Length;
+            while (true)
+            {
+                while (j > 0 && IsAsciiSpace(s[j - 1])) j--;
+                if (j <= 0) break;
+                if (max >= 0 && result.Count == max) { result.Add(s[..j]); break; }
+                int en = j;
+                while (j > 0 && !IsAsciiSpace(s[j - 1])) j--;
+                result.Add(s[j..en]);
+            }
+            result.Reverse();
+            return BytesList(result);
+        }
+
+        var sep = RequireBytes(sepArg, "sep");
+        if (sep.Length == 0) throw new StarlarkException("Empty separator cannot be used for splitting");
+        var parts = new List<byte[]>();
+        if (!right)
+        {
+            int pos = 0;
+            while (max < 0 || parts.Count < max)
+            {
+                int rel = s.AsSpan(pos).IndexOf(sep);
+                if (rel < 0) break;
+                parts.Add(s[pos..(pos + rel)]);
+                pos += rel + sep.Length;
+            }
+            parts.Add(s[pos..]);
+        }
+        else
+        {
+            int end = s.Length;
+            while (max < 0 || parts.Count < max)
+            {
+                int idx = end < sep.Length ? -1 : s.AsSpan(0, end).LastIndexOf(sep);
+                if (idx < 0) break;
+                parts.Add(s[(idx + sep.Length)..end]);
+                end = idx;
+            }
+            parts.Add(s[..end]);
+            parts.Reverse();
+        }
+        return BytesList(parts);
     }
 
     // ---------------------------------------------------------------- lists

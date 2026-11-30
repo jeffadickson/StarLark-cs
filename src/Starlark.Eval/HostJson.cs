@@ -11,7 +11,7 @@ namespace Starlark.Eval;
 /// <para>
 /// <see cref="ToScript"/> parses JSON text into Starlark values (objects become dicts, arrays lists, integers
 /// <c>int</c>, other numbers <c>float</c>). <see cref="FromScript{T}"/> serializes a Starlark value to JSON and reads it
-/// into <typeparamref name="T"/> with System.Text.Json, so ordinary DTO classes and records work. Property names use
+/// into <c>T</c> with System.Text.Json, so ordinary DTO classes and records work. Property names use
 /// snake_case in scripts and camelCase-insensitive matching on the .NET side.
 /// </para>
 /// </remarks>

@@ -487,21 +487,29 @@ only), `MutantReport` (summarises Stryker.NET mutation runs), `PrettyPrint`, `Se
 
 ## 15. Reference: interpreter settings
 
-| Property | Default | Meaning |
+| Property / Method | Default | Meaning |
 |---|---|---|
-| `Dialect` | `Dialect.Standard` | Language features (section 7). |
+| `Engine` | `Engine.Bytecode` | Execution engine: heap-frame bytecode VM (`Bytecode`, default) or reference `TreeWalker` (overridable via `STARLARK_ENGINE=tree`). |
+| `Dialect` | `Dialect.Standard` | Language features (section 7), including opt-in `EnableFutures`, `EnableNondeterministicFutures`, and `EnableArrowLambda`. |
 | `Print` | `Console.WriteLine` | Where `print()` goes. |
 | `SourceLoader` | none | Resolves `load()` names to source text; a chain of loads may be at most `MaxLoadDepth` (200) modules deep. |
+| `AsyncSourceLoader` | none | Async counterpart of `SourceLoader` used by `ExecuteAsync` / `CallValueAsync` so `load()` suspends without blocking. |
+| `CompiledModuleLoader` | none | Returns precompiled `CompiledProgram` instances for `load()`, skipping re-parsing and bytecode compilation. |
+| `Compile(...)` | | Compiles source once into an immutable, reusable `CompiledProgram` executed via `Execute(program)` or `ExecuteAsync(program)`. |
+| `HostContext` | null | Per-run host state (`Evaluator.extra`) injected into registered host functions via `HostContext<T>` or `ScriptThread.GetHostContext<T>()`; also passable to `Execute(..., hostContext)`. |
+| `VisibleNames`, `GetCapabilities()` | | Lists every global name, host registration, dialect flag, and loader visible to scripts before execution. |
 | `MaxSteps` | 0 (none) | Step budget per run. |
 | `Timeout` | none | Wall-clock budget per run; also bounds `Typecheck`. |
 | `Cancellation` | none | Host cancellation token; also stops `Typecheck`. |
 | `MaxAllocatedBytes` | 0 (none) | Largest single string, list, tuple or bytes one operation may build; not a total. |
-| `MaxCallDepth` | 150 (1000 with recursion) | Nested calls before "Maximum call depth exceeded" ("Starlark stack overflow" with recursion); the thread's remaining stack can end a run sooner. |
-| `ScriptStackSize` | 0 (caller's thread) | Bytes of stack for a dedicated thread each run uses, for deep recursion; ignored in the browser. |
+| `MaxCallDepth` | 150 (1000 with recursion) | Nested calls before "Maximum call depth exceeded" ("Starlark stack overflow" with recursion); the bytecode VM uses heap frames so deep recursion does not consume the .NET stack. |
+| `ScriptStackSize` | 0 (caller's thread) | Bytes of stack for a dedicated thread each run uses (mainly useful for deep recursion on `Engine.TreeWalker`); ignored in the browser. |
 | `StringElements` | `Utf8` | String offsets in UTF-8 bytes or UTF-16 code units. |
 | `AllowGlobalReassign` | false | Let a file assign a global twice. |
 | `TypecheckBeforeExecute` | false | Run the static checker first and refuse programs with errors. |
-| `FutureLimits` | untrusted profile | Concurrency, spawn, host-operation, task call depth and buffered output caps; `RunInline`. |
+| `FutureLimits` | untrusted profile | Concurrency, spawn, host-operation, task call depth and buffered output caps; `RunInline`, `RunCooperative`, and opt-in `CaptureClosures`. |
+| `JitCompiler` | null | Optional Tier-2 CIL JIT (`Starlark.Jit.StarlarkJit.Enable(it)`) for hot leaf functions, default-arg lambdas, and capturing closures. |
+| `Debugger`, `Profiler` | null | Optional zero-overhead-when-detached bytecode VM debugger (`IVmDebugger`) and flamegraph profiler (`VmProfiler`). |
 | `LastRunSteps` | | After any run (also a failed one): the steps it took. |
 | `ThreadName`, `ThreadLocals` | empty | Go-style thread name and locals, visible to host functions through `ScriptThread`. |
 | `LastRunStats` | null | After a run that started tasks or host futures: steps, spawns, peak concurrency, host calls; null otherwise. |

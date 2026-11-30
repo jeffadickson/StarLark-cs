@@ -356,4 +356,15 @@ inline mode on any platform.
 <<<
 VERIFICATION: InlineFuturesTests (every futures example program run both ways); the playground self test in a browser
 
+[REQUIREMENT]
+UID: FUT-HOST-011
+STATUS: Implemented
+TITLE: Cooperative async futures and opt-in closure value capture
+STATEMENT: >>>
+Under ExecuteAsync, FutureLimits.RunCooperative shall schedule script tasks without spawning OS threads and yield between
+tasks via Task.Yield. Opt-in FutureLimits.CaptureClosures shall allow closures over enclosing frames to cross to tasks by
+deep-copying and freezing captured locals at spawn time while keeping FUT-ISO-002 strict by default.
+<<<
+VERIFICATION: VmTests.CooperativeFuturesRunWithoutWorkerThreadsOnSingleThreadedContext, VmTests.FuturesCaptureClosuresSnapshotsEnclosingLocalsSafely
+
 [/SECTION]

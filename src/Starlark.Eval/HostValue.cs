@@ -10,7 +10,7 @@ namespace Starlark.Eval;
 /// </summary>
 /// <remarks>
 /// Register an instance with <see cref="Interpreter.DefineValue"/> or return it from a registered function; values
-/// that implement this interface pass through <see cref="Interop.ToStar"/> unchanged.
+/// that implement this interface pass through <see cref="Interop.ToStar(object?, bool)"/> unchanged.
 /// </remarks>
 public interface IHostValue
 {

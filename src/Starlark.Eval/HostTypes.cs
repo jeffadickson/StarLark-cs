@@ -8,7 +8,7 @@ namespace Starlark.Eval;
 /// <summary>
 /// Maps .NET types to the static checker's <see cref="Ty"/>, so calls to registered host functions and uses of exposed
 /// objects are checked before a script runs. Parameter types are as permissive as the run-time conversion in
-/// <see cref="Interop.FromStar"/> (an int is accepted where a double is wanted, a str or utf16 where a string is
+/// <see cref="Interop.FromStar(object?, Type)"/> (an int is accepted where a double is wanted, a str or utf16 where a string is
 /// wanted), so the checker never rejects a call that would work.
 /// </summary>
 public static class HostTypes
@@ -21,7 +21,13 @@ public static class HostTypes
         var ps = new List<SigParam>();
         foreach (var p in method.GetParameters())
         {
-            if (p.ParameterType == typeof(Interpreter) || p.ParameterType == typeof(CancellationToken) || p.ParameterType == typeof(ScriptThread)) continue;
+            if (p.ParameterType == typeof(Interpreter)
+                || p.ParameterType == typeof(CancellationToken)
+                || p.ParameterType == typeof(ScriptThread)
+                || (p.ParameterType.IsGenericType && p.ParameterType.GetGenericTypeDefinition() == typeof(HostContext<>)))
+            {
+                continue;
+            }
             string pname = p.Name ?? "arg";
             string snake = Interop.SnakeCase(pname);
             ps.Add(new SigParam(snake, ParamMode.PosOrName, ForParameter(p.ParameterType), !p.HasDefaultValue)
@@ -89,7 +95,7 @@ public static class HostTypes
 
     private static Ty Sequence(Ty item) => Ty.Union([new Ty.ListTy(item), new Ty.TupleOfTy(item), new Ty.SetTy(item)]);
 
-    /// <summary>What a script receives from a value of the given .NET type, mirroring <see cref="Interop.ToStar"/>.</summary>
+    /// <summary>What a script receives from a value of the given .NET type, mirroring <see cref="Interop.ToStar(object?, bool)"/>.</summary>
     public static Ty ForResult(Type t, int depth)
     {
         if (t == typeof(void) || t == typeof(Task) || t == typeof(ValueTask)) return Ty.None;

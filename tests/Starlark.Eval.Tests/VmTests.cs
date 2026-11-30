@@ -819,6 +819,132 @@ public class VmTests
         }
     }
 
+    /// <summary>Tier-2 CIL JIT executes every supported arithmetic, bitwise, comparison, short-circuit, constant, and control-flow opcode identically to TreeWalker.</summary>
+    [Fact]
+    public void Tier2JitCoversAllSupportedOpcodesAndDeoptimization()
+    {
+        const string src = """
+            G = 7
+            S = "ok"
+
+            def make_calc(offset):
+                def calc(a, b, f = 1.5, flag = True):
+                    if not flag:
+                        return
+                    x = (a + b) - (a * 2)
+                    y = (a // 2) + (a % 3)
+                    z = ((a & 15) | (b ^ 3)) + ((a << 1) >> 1)
+                    u = (-x) + (+b) + (~a)
+                    c1 = (a == b) or (a != b)
+                    c2 = (a < b) and (a <= b)
+                    c3 = (a > b) or (a >= b)
+                    fv = (f / 2.0) + (f * 2.0)
+                    picked = S if (c1 and (c2 or c3)) else ""
+                    n = 0
+                    if picked and (a > 0):
+                        n = y + z + u + G + offset
+                        n += 1
+                    elif a < 0:
+                        return 1
+                    return n + fv
+                return calc
+
+            def run():
+                fn = make_calc(5)
+                last = None
+                for i in range(1, 40):
+                    last = fn(i, i + 2)
+                    _ = fn(i, i + 2, 2.5, False)
+                return last
+
+            r = run()
+            """;
+        var dialect = Dialect.Standard with { EnableTopLevelStmt = true };
+        var tree = new Interpreter { Engine = Engine.TreeWalker, Dialect = dialect }.Execute("jit_all.star", src).Globals["r"];
+        var jitIt = new Interpreter { Engine = Engine.Bytecode, Dialect = dialect };
+        var jit = Starlark.Jit.StarlarkJit.Enable(jitIt, hotThreshold: 10);
+        var jitVal = jitIt.Execute("jit_all.star", src).Globals["r"];
+        Assert.Equal(Repr.Of(tree), Repr.Of(jitVal));
+        if (Starlark.Jit.StarlarkJit.IsSupported)
+        {
+            Assert.True(jit!.CompiledFunctionCount >= 1);
+        }
+
+        // Unassigned global and division-by-zero deoptimize cleanly with exact error messages.
+        var ex = Assert.Throws<StarlarkException>(() => jitIt.Execute("jit_unassigned_global.star", """
+            def f(x):
+                return x + LATER if x == 25 else x + 1
+            for i in range(26):
+                f(i)
+            LATER = 1
+            """));
+        Assert.Contains("LATER", ex.RawMessage);
+
+        var divEx = Assert.Throws<StarlarkException>(() => jitIt.Execute("jit_div0.star", """
+            def g(x):
+                return 10 // (25 - x)
+            for i in range(26):
+                g(i)
+            """));
+        Assert.Contains("division by zero", divEx.RawMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>CompiledProgram metadata, Disassembler formatting, and VmDebugger stepping/breakpoints cover all public VM diagnostic APIs.</summary>
+    [Fact]
+    public void CompiledProgramDisassemblerAndDebuggerApisWork()
+    {
+        var it = new Interpreter { Dialect = Dialect.Standard with { EnableTopLevelStmt = true } };
+        const string src = """
+            def helper(n, k = 2):
+                s = 0
+                for i in range(n):
+                    s += i + k
+                return s
+            xs = [1, 2]
+            xs.append(helper(3))
+            r = xs[2]
+            """;
+        var prog = it.Compile("diag.star", src);
+        Assert.Equal("diag.star", prog.FileName);
+        Assert.Equal(it.Dialect, prog.Dialect);
+        Assert.False(prog.AllowGlobalReassign);
+        string disasm = prog.Disassemble();
+        Assert.Contains("ForRangePush", disasm);
+        Assert.Contains("CallMethod", disasm);
+        Assert.Contains("MakeFunction", disasm);
+
+        int hits = 0;
+        var dbg = new Starlark.Eval.Vm.VmDebugger(ctx =>
+        {
+            hits++;
+            Assert.Equal("diag.star", ctx.FileName);
+            Assert.True(ctx.Line >= 1);
+            Assert.True(ctx.Column >= 1);
+            Assert.NotEmpty(ctx.Function);
+            Assert.True(ctx.Steps >= 0);
+            Assert.NotEmpty(ctx.Frames);
+            Assert.NotNull(ctx.Frames[^1].Locals);
+            if (hits == 1) return Starlark.Eval.Vm.VmStepMode.StepInto;
+            if (hits == 2) return Starlark.Eval.Vm.VmStepMode.StepOver;
+            if (hits == 3) return Starlark.Eval.Vm.VmStepMode.StepOut;
+            return Starlark.Eval.Vm.VmStepMode.Continue;
+        });
+        dbg.AddBreakpoint("diag.star", 2);
+        Assert.True(dbg.RemoveBreakpoint("diag.star", 2));
+        dbg.AddBreakpoint("diag.star", 4);
+        dbg.SetMode(Starlark.Eval.Vm.VmStepMode.Continue);
+        var profiler = new Starlark.Eval.Vm.VmProfiler(sampleEvery: 1);
+        it.Debugger = dbg;
+        it.Profiler = profiler;
+        var mod = it.Execute(prog);
+        Assert.Equal(new BigInteger(9), mod.Globals["r"]);
+        Assert.True(hits >= 3);
+        Assert.NotEmpty(profiler.FunctionSteps);
+        Assert.NotEmpty(profiler.FunctionCalls);
+        Assert.NotEmpty(profiler.FoldedStacks);
+        Assert.Contains("diag.star:helper", profiler.ToFoldedStacks());
+    }
+
     private static void AssertEnginesMatch(string code, string globalName)
     {
         var dialect = Dialect.Standard with { EnableTopLevelStmt = true, EnableTypes = DialectTypes.Enable, EnableFStrings = true };

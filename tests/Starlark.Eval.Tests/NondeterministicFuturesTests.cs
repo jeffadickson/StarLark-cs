@@ -38,7 +38,7 @@ public class NondeterministicFuturesTests
     }
 
     /// <summary>done() costs steps, so polling it in a loop cannot dodge the step limit.</summary>
-    [Fact(Skip = "Intermittently aborts the test host when a held worker outlives the run; under investigation")]
+    [Fact]
     public void DonePollingCostsSteps()
     {
         var gate = new ManualResetEventSlim(false);
@@ -72,7 +72,7 @@ public class NondeterministicFuturesTests
     }
 
     /// <summary>When the first finisher failed, first_of raises that failure.</summary>
-    [Fact(Skip = "Intermittently aborts the test host when a held worker outlives the run; under investigation")]
+    [Fact]
     public void FirstOfRaisesAFailure()
     {
         var gate = new ManualResetEventSlim(false);
@@ -100,8 +100,8 @@ public class NondeterministicFuturesTests
     }
 
     /// <summary>first_of respects the deadline instead of waiting forever for a task that never finishes.</summary>
-    [Fact(Skip = "Intermittently aborts the test host when a held worker outlives the run; under investigation")]
-    public void FirstOfHonoursTheDeadline()
+    [Fact]
+    public async Task FirstOfHonoursTheDeadline()
     {
         var gate = new ManualResetEventSlim(false);
         var it = New(i =>
@@ -114,7 +114,9 @@ public class NondeterministicFuturesTests
         try
         {
             var task = Task.Run(() => Assert.ThrowsAny<Exception>(() => it.Execute("t", program)));
-            Assert.True(task.Wait(TimeSpan.FromSeconds(30)), "first_of did not return at the deadline");
+            var finished = await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.Same(task, finished);
+            await task;
         }
         finally
         {

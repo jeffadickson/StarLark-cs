@@ -166,7 +166,10 @@ public sealed class StarEnumValue(StarEnumType type, object? value, int index)
 public static class Annotations
 {
     /// <summary>Throws if <paramref name="v"/> does not match <paramref name="ty"/>.</summary>
+    /// <param name="ty">Expected Starlark type annotation.</param>
+    /// <param name="v">Runtime value to validate.</param>
     /// <param name="what"><c>argument</c> or <c>return type</c>.</param>
+    /// <param name="name">Optional parameter name.</param>
     public static void Check(Ty ty, object? v, string what, string? name = null)
     {
         if (ty.Matches(v)) return;

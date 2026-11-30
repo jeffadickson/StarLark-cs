@@ -551,6 +551,7 @@ public sealed class Interpreter
     public void Register(string name, Delegate function, bool threadSafe = false, bool asFuture = false)
     {
         _universe[name] = Interop.Wrap(name, function, threadSafe, asFuture);
+        _hostNames.Add(name);
         var signature = HostTypes.SignatureOf(name, function.Method);
         // With futures enabled, a task-returning function registered asFuture hands the script a future, not the value.
         bool returnsTask = function.Method.ReturnType == typeof(Task) || function.Method.ReturnType == typeof(ValueTask)
@@ -565,15 +566,17 @@ public sealed class Interpreter
     public void Expose(string name, object target)
     {
         _universe[name] = Interop.Expose(target);
+        _hostNames.Add(name);
         _universeFrozen = false;
         _hostFunctions.Remove(name);
         _hostTypes[name] = HostTypes.ForExposed(target);
     }
 
-    /// <summary>Predeclare any .NET value, converted with <see cref="Interop.ToStar"/>.</summary>
+    /// <summary>Predeclare any .NET value, converted with <see cref="Interop.ToStar(object?, bool)"/>.</summary>
     public void DefineValue(string name, object? value)
     {
         _universe[name] = Interop.ToStar(value);
+        _hostNames.Add(name);
         _universeFrozen = false;
         _hostFunctions.Remove(name);
         if (value is not null && value is not IHostValue) _hostTypes[name] = HostTypes.ForResult(value.GetType(), 0);
@@ -609,10 +612,36 @@ public sealed class Interpreter
 
     private readonly Dictionary<string, TypeCheck.Signature> _hostFunctions = [];
     private readonly Dictionary<string, Ty> _hostTypes = [];
+    private readonly HashSet<string> _hostNames = [];
+
+    /// <summary>
+    /// Optional per-run host state (the analogue of Starlark-Rust's <c>Evaluator.extra</c>) visible to registered host
+    /// functions via <see cref="HostContext{T}"/> or <see cref="ScriptThread.GetHostContext{T}"/>, never to scripts
+    /// (<c>HOST-RUN-004</c>). Can also be passed per call to <see cref="Execute(string, string, object?)"/>.
+    /// </summary>
+    public object? HostContext { get; set; }
+
+    /// <summary>
+    /// Sorted list of every global name currently visible to scripts in this interpreter's universe
+    /// (built-ins, enabled dialect extensions, and host registrations) (<c>HOST-SAFE-005</c>).
+    /// </summary>
+    public IReadOnlyList<string> VisibleNames => _universe.Keys.Order(StringComparer.Ordinal).ToArray();
+
+    /// <summary>
+    /// Returns a read-only audit snapshot of every universe name, host registration, dialect setting, and loader
+    /// exposed to scripts before execution (<c>HOST-SAFE-005</c>).
+    /// </summary>
+    public InterpreterCapabilities GetCapabilities() => new(
+        VisibleNames,
+        _hostNames.Order(StringComparer.Ordinal).ToArray(),
+        Dialect,
+        SourceLoader is not null,
+        AsyncSourceLoader is not null,
+        CompiledModuleLoader is not null);
 
     /// <summary>
     /// Call a global function defined by a script (for example <c>def decide(order)</c>) from the host, converting
-    /// arguments with <see cref="Interop.ToStar"/> and the result to <typeparamref name="T"/>.
+    /// arguments with <see cref="Interop.ToStar(object?, bool)"/> and the result to <typeparamref name="T"/>.
     /// </summary>
     public T Call<T>(Module module, string function, params object?[] args)
     {
@@ -627,6 +656,7 @@ public sealed class Interpreter
     public void Define(string name, object? value)
     {
         _universe[name] = value;
+        _hostNames.Add(name);
         _universeFrozen = false;
         _hostFunctions.Remove(name);
         _hostTypes.Remove(name);
@@ -640,6 +670,7 @@ public sealed class Interpreter
     public void Define(string name, Func<Interpreter, IReadOnlyList<object?>, IReadOnlyList<KeyValuePair<string, object?>>, object?> fn)
     {
         _universe[name] = new Builtin(name, fn);
+        _hostNames.Add(name);
         _universeFrozen = false;
         _hostFunctions.Remove(name);
         _hostTypes.Remove(name);
@@ -652,6 +683,18 @@ public sealed class Interpreter
     {
         var ast = AstModule.Parse(filename, source, Dialect);
         return Execute(ast);
+    }
+
+    /// <summary>
+    /// Parse, resolve and run a module with a per-run <paramref name="hostContext"/> visible to host functions via
+    /// <see cref="HostContext{T}"/> or <see cref="ScriptThread.GetHostContext{T}"/>, restoring the previous context on exit.
+    /// </summary>
+    public Module Execute(string filename, string source, object? hostContext)
+    {
+        var previous = HostContext;
+        HostContext = hostContext;
+        try { return Execute(filename, source); }
+        finally { HostContext = previous; }
     }
 
     /// <summary>
@@ -727,11 +770,29 @@ public sealed class Interpreter
         return Vm.Vm.ExecuteModule(this, Ctx, program.Code, checkCollected: vmScope.IsOutermost);
     });
 
+    /// <summary>Execute a previously compiled <see cref="CompiledProgram"/> with a per-run <paramref name="hostContext"/>.</summary>
+    public Module Execute(CompiledProgram program, object? hostContext)
+    {
+        var previous = HostContext;
+        HostContext = hostContext;
+        try { return Execute(program); }
+        finally { HostContext = previous; }
+    }
+
     /// <summary>
     /// Parse, compile, and run a module asynchronously on the bytecode VM, cooperatively suspending on futures
     /// (<c>get()</c>, <c>all_of()</c>, <c>first_of()</c>, <c>parallel_map()</c>), async <c>load()</c>, and async host operations.
     /// </summary>
     public Task<Module> ExecuteAsync(string filename, string source) => ExecuteAsync(AstModule.Parse(filename, source, Dialect));
+
+    /// <summary>Parse, compile, and run a module asynchronously with a per-run <paramref name="hostContext"/>.</summary>
+    public async Task<Module> ExecuteAsync(string filename, string source, object? hostContext)
+    {
+        var previous = HostContext;
+        HostContext = hostContext;
+        try { return await ExecuteAsync(filename, source).ConfigureAwait(false); }
+        finally { HostContext = previous; }
+    }
 
     /// <summary>
     /// Compile and run a parsed module asynchronously on the bytecode VM, cooperatively suspending on futures,
@@ -774,6 +835,15 @@ public sealed class Interpreter
             }
             RecordSteps(ctx.Steps);
         }
+    }
+
+    /// <summary>Execute a precompiled <see cref="CompiledProgram"/> asynchronously with a per-run <paramref name="hostContext"/>.</summary>
+    public async Task<Module> ExecuteAsync(CompiledProgram program, object? hostContext)
+    {
+        var previous = HostContext;
+        HostContext = hostContext;
+        try { return await ExecuteAsync(program).ConfigureAwait(false); }
+        finally { HostContext = previous; }
     }
 
     /// <summary>Calls a VM-compiled Starlark function asynchronously, cooperatively suspending on futures and async host calls.</summary>
